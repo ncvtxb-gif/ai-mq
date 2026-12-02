@@ -1,0 +1,199 @@
+# Hermes Agent（Nous Research）全功能自托管 —— A/B 对比中的 B 组大脑
+# 保留原生全部能力（终端 / 文件 / 联网搜索 / 记忆 / Skills / 自我进化），只限制"爆炸半径"：
+#   - 独立 ServiceAccount，不挂载 K8s Token，无集群 API 权限
+#   - NetworkPolicy：仅允许 meeting-elf-ai-hermes 访问；出网放开公网但禁止访问集群/内网网段
+#   - 状态（记忆、Skills、配置、会话）持久化到独立 PVC
+#
+# 首次启动由 init-config 自动写入 /opt/data/config.yaml 与 /opt/data/.env（指向 deepseek-v4.1-flash-1017），
+# 若 PVC 已有配置则保留不覆盖，便于 Hermes 原生配置与 Skills 持续演进。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: meeting-elf-hermes-secret
+  namespace: meeting-elf
+type: Opaque
+stringData:
+  # Hermes OpenAI 兼容 API Server 的 Bearer Token（B 组 ai-python 用它访问 Hermes）
+  API_SERVER_KEY: "<REPLACE_WITH_HERMES_API_SERVER_KEY>"
+  # Hermes 底层模型提供商（与 A 组使用同一底座，确保 A/B 对比隔离出 Agent 本身的差异）
+  OPENAI_BASE_URL: "https://your-openai-compatible-endpoint/v1"
+  OPENAI_MODEL: "deepseek-v4.1-flash-1017"
+  OPENAI_API_KEY: "<REPLACE_WITH_OPENAI_API_KEY>"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hermes-data
+  namespace: meeting-elf
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rook-ceph-block
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hermes-agent
+  namespace: meeting-elf
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hermes-agent
+  namespace: meeting-elf
+spec:
+  replicas: 1 # 记忆/Skills 存在 RWO 卷上，单实例保证状态一致
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: hermes-agent
+  template:
+    metadata:
+      labels:
+        app: hermes-agent
+    spec:
+      serviceAccountName: hermes-agent
+      automountServiceAccountToken: false
+      initContainers:
+        - name: init-config
+          image: docker.io/library/alpine:3.21
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              if [ ! -f /opt/data/config.yaml ]; then
+                cat > /opt/data/config.yaml <<EOF
+              model:
+                default: "${OPENAI_MODEL}"
+                provider: "custom"
+                base_url: "${OPENAI_BASE_URL}"
+                api_key: "${OPENAI_API_KEY}"
+              EOF
+              fi
+              if [ ! -f /opt/data/.env ]; then
+                cat > /opt/data/.env <<EOF
+              API_SERVER_ENABLED=true
+              API_SERVER_HOST=0.0.0.0
+              API_SERVER_PORT=8642
+              API_SERVER_KEY=${API_SERVER_KEY}
+              OPENAI_BASE_URL=${OPENAI_BASE_URL}
+              OPENAI_API_KEY=${OPENAI_API_KEY}
+              EOF
+              fi
+          envFrom:
+            - secretRef:
+                name: meeting-elf-hermes-secret
+          volumeMounts:
+            - name: data
+              mountPath: /opt/data
+      containers:
+        - name: hermes
+          # 上线前建议把 latest 固定为具体版本 tag，保证 A/B 期间行为可复现
+          image: docker.io/nousresearch/hermes-agent:latest
+          args: ["gateway", "run"]
+          ports:
+            - name: api
+              containerPort: 8642
+          env:
+            - name: API_SERVER_ENABLED
+              value: "true"
+            - name: API_SERVER_HOST
+              value: "0.0.0.0"
+            - name: API_SERVER_PORT
+              value: "8642"
+            - name: HERMES_DASHBOARD
+              value: "1"
+            - name: HERMES_DASHBOARD_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meeting-elf-hermes-secret
+                  key: API_SERVER_KEY
+            - name: TZ
+              value: Asia/Shanghai
+          envFrom:
+            - secretRef:
+                name: meeting-elf-hermes-secret
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          readinessProbe:
+            tcpSocket:
+              port: 8642
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 8642
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /opt/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: hermes-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermes-agent
+  namespace: meeting-elf
+spec:
+  selector:
+    app: hermes-agent
+  ports:
+    - name: api
+      port: 8642
+      targetPort: 8642
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hermes-agent-isolation
+  namespace: meeting-elf
+spec:
+  podSelector:
+    matchLabels:
+      app: hermes-agent
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: meeting-elf-ai-hermes
+      ports:
+        - port: 8642
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # 公网放开（联网搜索、大模型 API 等原生能力），禁止访问集群与内网
+    # 网段按当前集群推断：Pod 10.42.0.0/16、Service 10.43.0.0/16、节点 192.168.0.0/16，如不同请调整
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16

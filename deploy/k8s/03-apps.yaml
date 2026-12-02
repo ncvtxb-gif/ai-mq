@@ -1,0 +1,320 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-ai
+  namespace: meeting-elf
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: meeting-elf-ai
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-ai
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: meeting-elf-ai
+      containers:
+        - name: ai-python
+          image: docker.io/library/python:3.12-slim
+          workingDir: /artifacts/ai-python
+          command: ["/artifacts/ai-python/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+          ports:
+            - containerPort: 8000
+          env:
+            - name: OPENAI_MODEL
+              value: qwen4-max
+            - name: LLM_MAX_CONCURRENCY
+              value: "20"
+            - name: LLM_TIMEOUT_SECONDS
+              value: "120"
+            - name: LLM_TEMPERATURE
+              value: "0.1"
+          envFrom:
+            - secretRef:
+                name: meeting-elf-llm-secret
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meeting-elf-ai
+  namespace: meeting-elf
+spec:
+  selector:
+    app: meeting-elf-ai
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-api
+  namespace: meeting-elf
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meeting-elf-api
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-api
+    spec:
+      serviceAccountName: meeting-elf-scaler
+      containers:
+        - name: go-api
+          image: docker.io/library/alpine:3.21
+          command: ["/artifacts/bin/meeting-elf-core"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: RUN_MODE
+              value: api
+            - name: PORT
+              value: "8080"
+            - name: PG_MAX_CONNS
+              value: "15"
+            - name: FEISHU_QPS_LIMIT
+              value: "25"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDIS_ADDR
+              value: redis:6379
+            - name: AI_ENGINE_URL
+              value: http://meeting-elf-ai:8000
+            # 三裁判民主投票团（3 × DeepSeek-v4.1-flash 多视角独立席位）
+            - name: AI_SHADOW_ENGINE_URL
+              value: http://meeting-elf-ai-hermes:8000
+            - name: AI_SHADOW_GROUP
+              value: judge1
+            - name: AI_GROUP_C_ENGINE_URL
+              value: http://meeting-elf-ai-qwen:8000
+            - name: AI_GROUP_C_GROUP
+              value: judge3
+            - name: AI_GROUP_D_ENGINE_URL
+              value: http://meeting-elf-ai-kimi:8000
+            - name: AI_GROUP_D_GROUP
+              value: judge2
+            - name: TZ
+              value: Asia/Shanghai
+            - name: SSL_CERT_FILE
+              value: /artifacts/certs/ca-certificates.crt
+          envFrom:
+            - configMapRef:
+                name: meeting-elf-booking-settings
+            - secretRef:
+                name: meeting-elf-booking-credentials
+            - secretRef:
+                name: meeting-elf-db-secret
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meeting-elf-api
+  namespace: meeting-elf
+spec:
+  selector:
+    app: meeting-elf-api
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-worker
+  namespace: meeting-elf
+spec:
+  # 6 个常驻静默热备 Pod × 10 并发槽位 = 60 场同时在途质检（覆盖 37 间会议室满载 + 线上会议零堵车）
+  replicas: 6
+  selector:
+    matchLabels:
+      app: meeting-elf-worker
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-worker
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: meeting-elf-worker
+      containers:
+        - name: go-worker
+          image: docker.io/library/alpine:3.21
+          command: ["/artifacts/bin/meeting-elf-core"]
+          env:
+            - name: RUN_MODE
+              value: worker
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: WORKER_POOL_GROUP
+              value: hot-standby
+            - name: WORKER_MAX_CONCURRENCY
+              value: "10"
+            - name: SHADOW_MAX_CONCURRENCY
+              value: "4"
+            - name: FEISHU_QPS_LIMIT
+              value: "25"
+            - name: PG_MAX_CONNS
+              value: "10"
+            - name: REDIS_ADDR
+              value: redis:6379
+            - name: AI_ENGINE_URL
+              value: http://meeting-elf-ai:8000
+            # 三裁判民主投票团（3 × DeepSeek-v4.1-flash 多视角独立席位）
+            - name: AI_SHADOW_ENGINE_URL
+              value: http://meeting-elf-ai-hermes:8000
+            - name: AI_SHADOW_GROUP
+              value: judge1
+            - name: AI_GROUP_C_ENGINE_URL
+              value: http://meeting-elf-ai-qwen:8000
+            - name: AI_GROUP_C_GROUP
+              value: judge3
+            - name: AI_GROUP_D_ENGINE_URL
+              value: http://meeting-elf-ai-kimi:8000
+            - name: AI_GROUP_D_GROUP
+              value: judge2
+            - name: TZ
+              value: Asia/Shanghai
+            - name: SSL_CERT_FILE
+              value: /artifacts/certs/ca-certificates.crt
+          envFrom:
+            - configMapRef:
+                name: meeting-elf-booking-settings
+            - secretRef:
+                name: meeting-elf-booking-credentials
+            - secretRef:
+                name: meeting-elf-db-secret
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-web
+  namespace: meeting-elf
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meeting-elf-web
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-web
+    spec:
+      containers:
+        - name: web
+          image: docker.io/library/nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+        - name: nginx-conf
+          configMap:
+            name: meeting-elf-nginx-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meeting-elf-web-internal
+  namespace: meeting-elf
+spec:
+  selector:
+    app: meeting-elf-web
+  ports:
+    - port: 8080
+      targetPort: 80

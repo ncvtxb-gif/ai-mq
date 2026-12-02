@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: meeting-elf-db-secret
+  namespace: meeting-elf
+type: Opaque
+stringData:
+  POSTGRES_DB: meeting_elf
+  POSTGRES_USER: meeting
+  POSTGRES_PASSWORD: "<REPLACE_WITH_STRONG_DB_PASSWORD>"
+  DATABASE_URL: "postgres://meeting:<REPLACE_WITH_STRONG_DB_PASSWORD>@postgres:5432/meeting_elf?sslmode=disable"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: meeting-elf-llm-secret
+  namespace: meeting-elf
+type: Opaque
+stringData:
+  OPENAI_BASE_URL: "https://your-openai-compatible-endpoint/v1"
+  OPENAI_MODEL: "qwen4-max"
+  OPENAI_API_KEY: "<REPLACE_WITH_OPENAI_API_KEY>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: meeting-elf
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17-alpine
+          args: ["-c", "max_connections=300", "-c", "shared_buffers=256MB"]
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: meeting-elf-db-secret
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: TZ
+              value: Asia/Shanghai
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "meeting", "-d", "meeting_elf"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: meeting-elf
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: meeting-elf
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: docker.io/library/redis:7-alpine
+          command: ["redis-server", "--appendonly", "yes"]
+          ports:
+            - containerPort: 6379
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redis-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: meeting-elf
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379

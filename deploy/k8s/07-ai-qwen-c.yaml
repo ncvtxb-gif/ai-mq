@@ -1,0 +1,72 @@
+# 民主裁判 3（客观平衡席 · DeepSeek-v4.1-flash）：侧重审计参会角色到位与全局公平性，独立对照主检 Qwen4-Max 投票。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-ai-qwen
+  namespace: meeting-elf
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meeting-elf-ai-qwen
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-ai-qwen
+    spec:
+      containers:
+        - name: ai-python
+          image: docker.io/library/python:3.12-slim
+          workingDir: /artifacts/ai-python
+          command: ["/artifacts/ai-python/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: meeting-elf-llm-secret
+          env:
+            - name: AB_GROUP
+              value: judge3
+            - name: OPENAI_MODEL
+              value: deepseek-v4.1-flash-1017
+            - name: JUDGE_PERSPECTIVE
+              value: balance
+            - name: LLM_TEMPERATURE
+              value: "0.45"
+            - name: LLM_MAX_CONCURRENCY
+              value: "20"
+            - name: LLM_TIMEOUT_SECONDS
+              value: "90"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meeting-elf-ai-qwen
+  namespace: meeting-elf
+spec:
+  selector:
+    app: meeting-elf-ai-qwen
+  ports:
+    - port: 8000
+      targetPort: 8000

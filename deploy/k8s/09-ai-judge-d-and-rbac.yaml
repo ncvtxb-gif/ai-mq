@@ -1,0 +1,122 @@
+# 民主裁判 2（效率事实席 · DeepSeek-v4.1-flash）：侧重审计主题聚焦、数据事实与讨论效率，独立对照主检 Qwen4-Max 投票。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meeting-elf-ai-kimi
+  namespace: meeting-elf
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meeting-elf-ai-kimi
+  template:
+    metadata:
+      labels:
+        app: meeting-elf-ai-kimi
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: meeting-elf-ai-kimi
+      containers:
+        - name: ai-python
+          image: docker.io/library/python:3.12-slim
+          workingDir: /artifacts/ai-python
+          command: ["/artifacts/ai-python/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: meeting-elf-llm-secret
+          env:
+            - name: AB_GROUP
+              value: judge2
+            - name: OPENAI_MODEL
+              value: deepseek-v4.1-flash-1017
+            - name: JUDGE_PERSPECTIVE
+              value: efficiency
+            - name: LLM_TEMPERATURE
+              value: "0.35"
+            - name: LLM_MAX_CONCURRENCY
+              value: "20"
+            - name: LLM_TIMEOUT_SECONDS
+              value: "90"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: meeting-elf-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meeting-elf-ai-kimi
+  namespace: meeting-elf
+spec:
+  selector:
+    app: meeting-elf-ai-kimi
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+# 最小权限命名空间级 RBAC：仅允许 meeting-elf-api 在流水线编排器中热调整本命名空间下质检相关 Deployment 的副本数与 HPA 下限
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: meeting-elf-scaler
+  namespace: meeting-elf
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: meeting-elf-deployment-scaler
+  namespace: meeting-elf
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    resourceNames:
+      - meeting-elf-worker
+      - meeting-elf-ai
+      - meeting-elf-ai-hermes
+      - meeting-elf-ai-qwen
+      - meeting-elf-ai-kimi
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    resourceNames:
+      - meeting-elf-worker-hpa
+      - meeting-elf-ai-hpa
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: meeting-elf-deployment-scaler-binding
+  namespace: meeting-elf
+subjects:
+  - kind: ServiceAccount
+    name: meeting-elf-scaler
+    namespace: meeting-elf
+roleRef:
+  kind: Role
+  name: meeting-elf-deployment-scaler
+  apiGroup: rbac.authorization.k8s.io

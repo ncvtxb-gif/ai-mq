@@ -1,0 +1,32 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+build_out/
+tsconfig.tsbuildinfo
+*.log
+*.tar.gz
+*.tgz
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Go build outputs
+backend-go/meeting-elf-core
+backend-go/server
+
+# Secrets & Local Env Files (NEVER commit!)
+.env
+.env.*
+!.env.example
+K8S.txt
+openai的提供商key.txt
+会议精灵集成平台.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
