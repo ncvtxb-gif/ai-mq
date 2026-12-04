@@ -4,10 +4,11 @@ import os
 import socket
 import time
 from typing import List
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+import httpx
 
-from .llm_client import call_openai_compatible, normalize_scores
+from .llm_client import call_openai_compatible, normalize_scores, _get_http_client
 from .models import (
     EvaluateRequest,
     EvaluateResponse,
@@ -189,6 +190,18 @@ async def evaluate_meeting(req: EvaluateRequest) -> EvaluateResponse:
             for s in req.training_samples[:4]
         ]
         llm_details.append(f"命中企业训练样本（{len(req.training_samples)} 条）：{' · '.join(sample_tags)}")
+    if req.memories:
+        mem_tags = [
+            f"[{m.kind}/{m.scope}] {m.title}（{m.score:.2f}）"
+            for m in req.memories[:6]
+        ]
+        llm_details.append(f"召回 Agent 长期记忆（{len(req.memories)} 条）：{' · '.join(mem_tags)}")
+    if req.related_meetings:
+        rm_tags = [
+            f"{rm.meetingDate}《{rm.title}》({rm.sourceEngine or 'hybrid'})"
+            for rm in req.related_meetings[:3]
+        ]
+        llm_details.append(f"语义召回相关历史会议（{len(req.related_meetings)} 场）：{' · '.join(rm_tags)}")
     for idx_t, thought in enumerate(thinking_items[:6], start=1):
         llm_details.append(f"思考 {idx_t}：{thought}")
     trace_steps.append(
@@ -338,6 +351,8 @@ async def evaluate_meeting(req: EvaluateRequest) -> EvaluateResponse:
         summary_line=str(parsed.get("summary_line") or ""),
         summary_for_next_meeting=next_summary,
         trace_steps=trace_steps,
+        recalled_memories=req.memories,
+        recalled_meetings=req.related_meetings,
         telemetry=TelemetryOut(
             model_name=model_name,
             prompt_tokens=p_tok,
@@ -350,3 +365,67 @@ async def evaluate_meeting(req: EvaluateRequest) -> EvaluateResponse:
             pod_name=pod_name,
         ),
     )
+
+
+class MemoryChatJSONReq(BaseModel):
+    model: str = ""
+    system_prompt: str
+    user_prompt: str
+
+
+class MemoryEmbedReq(BaseModel):
+    model: str = "text-embedding-v3"
+    inputs: List[str]
+
+
+@app.post("/v1/memory/chat-json")
+async def memory_chat_json_proxy(req: MemoryChatJSONReq):
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[: -len("/chat/completions")]
+    model = req.model.strip() or os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="集群未配置 OPENAI_API_KEY")
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": req.system_prompt},
+            {"role": "user", "content": req.user_prompt},
+        ],
+    }
+    if "kimi-k3" not in model.lower():
+        payload["temperature"] = 0.1
+    client = _get_http_client(45.0)
+    resp = await client.post(
+        f"{base_url}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    if resp.status_code >= 300:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:240])
+    data = resp.json()
+    content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+    return {"content": content, "model": model}
+
+
+@app.post("/v1/memory/embed")
+async def memory_embed_proxy(req: MemoryEmbedReq):
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[: -len("/chat/completions")]
+    if not api_key:
+        raise HTTPException(status_code=503, detail="集群未配置 OPENAI_API_KEY")
+    model = req.model.strip() or "text-embedding-v3"
+    client = _get_http_client(30.0)
+    resp = await client.post(
+        f"{base_url}/embeddings",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={"model": model, "input": req.inputs},
+    )
+    if resp.status_code >= 300:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:240])
+    data = resp.json()
+    items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
+    return {"embeddings": [it.get("embedding") or [] for it in items], "model": model}

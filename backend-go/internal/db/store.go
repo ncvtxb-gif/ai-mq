@@ -265,6 +265,9 @@ func (s *Store) InitSchema(ctx context.Context) error {
 			return fmt.Errorf("init schema failed: %w", err)
 		}
 	}
+	if err := s.InitMemorySchema(ctx); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -476,14 +476,19 @@ func (w *QCWorker) RunTribunalVoting(
 
 	type judgeSpec struct {
 		agentKey string
+		nodeID   string
 		abGroup  string
 		url      string
 		cfg      JudgeAgentCfg
 	}
 	specs := []judgeSpec{
-		{agentKey: "judge1", abGroup: w.cfg.AIShadowGroup, url: w.cfg.AIShadowURL, cfg: pCfg.Judges.Hermes},
-		{agentKey: "judge2", abGroup: w.cfg.AIGroupDGroup, url: w.cfg.AIGroupDURL, cfg: pCfg.Judges.Kimi},
-		{agentKey: "judge3", abGroup: w.cfg.AIGroupCGroup, url: w.cfg.AIGroupCURL, cfg: pCfg.Judges.Qwen},
+		{agentKey: "judge1", nodeID: "judge_hermes", abGroup: w.cfg.AIShadowGroup, url: w.cfg.AIShadowURL, cfg: pCfg.Judges.Hermes},
+		{agentKey: "judge2", nodeID: "judge_kimi", abGroup: w.cfg.AIGroupDGroup, url: w.cfg.AIGroupDURL, cfg: pCfg.Judges.Kimi},
+		{agentKey: "judge3", nodeID: "judge_qwen", abGroup: w.cfg.AIGroupCGroup, url: w.cfg.AIGroupCURL, cfg: pCfg.Judges.Qwen},
+	}
+
+	if meetingID > 0 {
+		w.updateJobNode(ctx, meetingID, "tribunal", "running", "正在汇总三位裁判 Agent 并行投票结果…", "投票中", w.cfg.PodName, 0, "三裁判并行投票仲裁中")
 	}
 
 	votes := make([]JudgeVote, len(specs))
@@ -499,6 +504,9 @@ func (w *QCWorker) RunTribunalVoting(
 				Reason: "已在编排器关闭或未配置服务地址",
 			}
 			continue
+		}
+		if meetingID > 0 {
+			w.updateJobNode(ctx, meetingID, sp.nodeID, "running", fmt.Sprintf("%s 正在独立复审评分…", sp.cfg.Label), "评审中", "", 0, "")
 		}
 		wg.Add(1)
 		go func(i int, s judgeSpec) {
@@ -607,6 +615,29 @@ func (w *QCWorker) RunTribunalVoting(
 				}
 			}
 			votes[i] = jv
+			if meetingID > 0 {
+				nodeSt := "passed"
+				nodeBadge := jv.Vote
+				if jv.Status == "ERROR" {
+					nodeSt = "error"
+					nodeBadge = "异常"
+				} else if jv.Total != nil {
+					if jv.Vote == "APPROVE" {
+						nodeBadge = fmt.Sprintf("赞成 %d分", *jv.Total)
+					} else if jv.Vote == "CHALLENGE" {
+						nodeBadge = fmt.Sprintf("质疑 %d分", *jv.Total)
+					} else {
+						nodeBadge = fmt.Sprintf("%d分", *jv.Total)
+					}
+				}
+				judgePod := ""
+				if resp != nil {
+					if tel, ok := resp["telemetry"].(map[string]any); ok {
+						judgePod = strField(tel, "pod_name")
+					}
+				}
+				w.updateJobNode(context.Background(), meetingID, s.nodeID, nodeSt, jv.Reason, nodeBadge, judgePod, int64(jv.LatencyMs), "")
+			}
 
 			// 同步写入 qc_ab_runs，完整沉淀三裁判跑批明细
 			if w.store != nil && w.store.Pool != nil {
@@ -664,6 +695,16 @@ func (w *QCWorker) RunTribunalVoting(
 	} else {
 		verdict.Status = "SPLIT_DECISION"
 		verdict.VerdictLabel = fmt.Sprintf("票数分歧（赞成 %d / 质疑 %d / 弃权 %d）", verdict.ApproveVotes, verdict.ChallengeVotes, verdict.AbstainVotes)
+	}
+
+	if meetingID > 0 {
+		tSt := "passed"
+		tBadge := fmt.Sprintf("赞成 %d/3", verdict.ApproveVotes)
+		if verdict.Status == "CONSENSUS_DISPUTED" {
+			tSt = "blocked"
+			tBadge = fmt.Sprintf("争议 %d/3", verdict.ChallengeVotes)
+		}
+		w.updateJobNode(context.Background(), meetingID, "tribunal", tSt, verdict.VerdictLabel, tBadge, w.cfg.PodName, 0, "")
 	}
 
 	if qcID > 0 && w.store != nil && w.store.Pool != nil {

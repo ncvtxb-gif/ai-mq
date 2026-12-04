@@ -19,6 +19,10 @@ type Config struct {
 	DatabaseURL          string
 	RedisAddr            string
 	RedisPassword        string
+	OpenSearchURL        string
+	OpenSearchUser       string
+	OpenSearchPass       string
+	OpenSearchIndex      string
 	AIEngineURL          string
 	AIShadowURL          string // B 组（Hermes）引擎地址，为空则不做 B 组影子对比
 	AIShadowGroup        string
@@ -57,6 +61,10 @@ func Load() *Config {
 		DatabaseURL:          envOr("DATABASE_URL", "postgres://meeting:meeting@postgres:5432/meeting_elf?sslmode=disable"),
 		RedisAddr:            envOr("REDIS_ADDR", "redis:6379"),
 		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
+		OpenSearchURL:        strings.TrimRight(os.Getenv("OPENSEARCH_URL"), "/"),
+		OpenSearchUser:       os.Getenv("OPENSEARCH_USERNAME"),
+		OpenSearchPass:       os.Getenv("OPENSEARCH_PASSWORD"),
+		OpenSearchIndex:      envOr("OPENSEARCH_ARCHIVE_INDEX", "meeting_archive_chunks_v1"),
 		AIEngineURL:          strings.TrimRight(envOr("AI_ENGINE_URL", "http://meeting-elf-ai:8000"), "/"),
 		AIShadowURL:          strings.TrimRight(os.Getenv("AI_SHADOW_ENGINE_URL"), "/"),
 		AIShadowGroup:        envOr("AI_SHADOW_GROUP", "hermes"),

@@ -111,6 +111,46 @@ class TrainingSampleIn(BaseModel):
     lesson: str = ""
 
 
+class MemoryItemIn(BaseModel):
+    id: str = ""
+    kind: str = "fact"  # "rule" | "preference" | "fact" | "episode"
+    scope: str = "global"  # "global" | "dept" | "topic"
+    dept_name: str = ""
+    topic_label: str = ""
+    title: str = ""
+    content: str = ""
+    why: str = ""
+    tags: List[str] = Field(default_factory=list)
+    pinned: bool = False
+    score: float = 0.0
+    match_mode: str = "lexical"
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_tags(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+
+class RelatedMeetingIn(BaseModel):
+    meetingId: int = 0
+    meetingNo: str = ""
+    title: str = ""
+    deptName: str = ""
+    topicLabel: str = ""
+    meetingDate: str = ""
+    score: float = 0.0
+    summaryText: str = ""
+    keyDecisions: List[str] = Field(default_factory=list)
+    matchedSnippets: List[str] = Field(default_factory=list)
+    sourceEngine: str = ""
+    matchReason: str = ""
+
+    @field_validator("keyDecisions", "matchedSnippets", mode="before")
+    @classmethod
+    def _coerce_rel_lists(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+
 class EvaluateRequest(BaseModel):
     request_id: str = ""
     idempotency_key: str = ""
@@ -120,6 +160,8 @@ class EvaluateRequest(BaseModel):
     standard: StandardPayload = Field(default_factory=StandardPayload)
     llm_override: Optional[LLMOverride] = None
     training_samples: List[TrainingSampleIn] = Field(default_factory=list)
+    memories: List[MemoryItemIn] = Field(default_factory=list)
+    related_meetings: List[RelatedMeetingIn] = Field(default_factory=list)
 
     @field_validator("prior_context", mode="before")
     @classmethod
@@ -131,7 +173,7 @@ class EvaluateRequest(BaseModel):
     def _coerce_standard(cls, v: Any) -> Any:
         return {} if v is None else v
 
-    @field_validator("training_samples", mode="before")
+    @field_validator("training_samples", "memories", "related_meetings", mode="before")
     @classmethod
     def _coerce_training_samples(cls, v: Any) -> Any:
         return [] if v is None else v
@@ -212,4 +254,6 @@ class EvaluateResponse(BaseModel):
     summary_line: str = ""
     summary_for_next_meeting: Optional[NextSummaryOut] = None
     trace_steps: List[TraceStepOut] = Field(default_factory=list)
+    recalled_memories: List[MemoryItemIn] = Field(default_factory=list)
+    recalled_meetings: List[RelatedMeetingIn] = Field(default_factory=list)
     telemetry: TelemetryOut

@@ -165,6 +165,38 @@ def build_user_prompt(req: EvaluateRequest, paragraphs: List[TranscriptParagraph
             decs = "；".join(s.key_decisions) if s.key_decisions else "无"
             lines.append(f"- {s.date}《{s.title}》：{s.summary_text}（历史决议：{decs}）")
 
+    if req.memories:
+        kind_labels = {
+            "rule": "口径规则",
+            "preference": "治理偏好",
+            "fact": "业务事实/黑话",
+            "episode": "历史共识/未决事项",
+        }
+        scope_labels = {"global": "全企业", "dept": "本部门", "topic": "同议题"}
+        lines.append("\n【Agent 长期记忆库命中（口径规则请严格遵循；业务事实与黑话用于准确理解上下文）】")
+        for idx_m, mem in enumerate(req.memories[:8], start=1):
+            k_lbl = kind_labels.get(mem.kind, mem.kind)
+            sc_lbl = scope_labels.get(mem.scope, mem.scope)
+            pin_tag = " [置顶]" if mem.pinned else ""
+            lines.append(f"{idx_m}. [{k_lbl} · {sc_lbl}{pin_tag}] 《{mem.title}》：{mem.content}")
+            if mem.why:
+                lines.append(f"   依据：{mem.why[:120]}")
+
+    if req.related_meetings:
+        lines.append("\n【语义召回的相关历史会议（只读跨会参考，帮助理解业务脉络与历史决议，绝不因本次未提及旧待办而硬扣分）】")
+        budget = 1500
+        used = 0
+        for idx_r, rm in enumerate(req.related_meetings[:4], start=1):
+            decs = "；".join(rm.keyDecisions[:3]) if rm.keyDecisions else "无"
+            entry = f"{idx_r}. {rm.meetingDate}《{rm.title}》（{rm.deptName or '未知部门'} · {rm.matchReason or rm.sourceEngine}）：{rm.summaryText[:160]}（决议：{decs[:140]}）"
+            if rm.matchedSnippets:
+                snip = " / ".join(s[:140] for s in rm.matchedSnippets[:2])
+                entry += f"\n   相关历史原话片段：{snip}"
+            if used > 0 and used + len(entry) > budget:
+                break
+            lines.append(entry)
+            used += len(entry)
+
     if req.training_samples:
         lines.append("\n【企业历史标杆与错题本训练经验（Few-Shot 校准参考，请充分吸取本公司真实口径与改判经验）】")
         for idx_s, ts in enumerate(req.training_samples[:4], start=1):

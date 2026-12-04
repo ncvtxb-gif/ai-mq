@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -186,6 +186,7 @@ export const App: React.FC = () => {
     }
     return 'booking';
   });
+  const [bookingSubTab, setBookingSubTab] = useState<'matrix' | 'mine'>('matrix');
   const [initialQcId] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
       return new URLSearchParams(window.location.search).get('id');
@@ -219,7 +220,7 @@ export const App: React.FC = () => {
     return cached && cached.date === getTodayShanghai() ? cached.rooms : [];
   });
   const [bookings, setBookings] = useState<RoomSlotBooking[]>(() => {
-    const cached = readSessionCache<{ date: string; slots: RoomSlotBooking[] }>('me_cache_slots_v2', 3 * 60 * 1000);
+    const cached = readSessionCache<{ date: string; slots: RoomSlotBooking[] }>('me_cache_slots_v4', 3 * 60 * 1000);
     return cached && cached.date === getTodayShanghai() ? cached.slots : [];
   });
   const [myBookings, setMyBookings] = useState<MyBookingItem[]>([]);
@@ -231,6 +232,10 @@ export const App: React.FC = () => {
   const [appeals, setAppeals] = useState<AppealTicket[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
   const [roomsError, setRoomsError] = useState('');
+  const roomsDateCacheRef = useRef<
+    Map<string, { fetchedAt: number; rooms: MeetingRoom[]; slots: RoomSlotBooking[] }>
+  >(new Map());
+  const roomsReqSeqRef = useRef(0);
 
   const [notifyMode, setNotifyMode] = useState<'realtime' | 'digest'>('digest');
   const [shadowMode, setShadowMode] = useState<boolean>(false);
@@ -257,6 +262,12 @@ export const App: React.FC = () => {
         : sessionInfo?.department || baseRoleMeta.department,
   };
   const isMobileMode = mobilePreview || isRealMobile;
+  const isEmployeeOnlyView =
+    !canSeeExecDashboard(role) &&
+    !canSeeDeptDashboard(role) &&
+    !canSeeAdminMeetings(role) &&
+    !canSeeQcGovernance(role) &&
+    !canSeeUserPermissions(role);
 
   const isNavAllowed = useCallback(
     (nav: NavKey, r: Role): boolean => {
@@ -296,12 +307,25 @@ export const App: React.FC = () => {
     }, 4200);
   }, []);
 
-  // 拉取飞书指定日期真实会议室与实时忙闲（force=true 时绕过 30s Redis 缓存强刷飞书）
+  // 拉取飞书指定日期真实会议室与实时忙闲（支持按日期内存缓存秒切 + 请求序号防竞态；force=true 时绕过缓存强刷飞书）
   const loadRoomsForDate = useCallback(async (dateStr: string, force = false) => {
+    const reqId = ++roomsReqSeqRef.current;
+    const today = getTodayShanghai();
+    const cacheTTL = dateStr < today ? 10 * 60 * 1000 : 45 * 1000;
+    const memHit = roomsDateCacheRef.current.get(dateStr);
+    if (!force && memHit && Date.now() - memHit.fetchedAt < cacheTTL) {
+      setRooms(memHit.rooms);
+      setBookings(memHit.slots);
+      setRoomsError('');
+      setLoadingRooms(false);
+      return;
+    }
+
     setLoadingRooms(true);
     setRoomsError('');
     try {
       const roomRes = await api.getRooms(dateStr, 'ALL', force);
+      if (reqId !== roomsReqSeqRef.current) return;
       const mappedRooms: MeetingRoom[] = (roomRes.rooms || []).map((rm) => ({
         id: rm.id,
         name: rm.name,
@@ -329,7 +353,12 @@ export const App: React.FC = () => {
                 end,
                 title: '',
                 organizer: '',
+                organizerId: '',
+                organizerAvatar: '',
+                organizerNick: '',
+                department: '',
                 meetingNo: '',
+                isMine: false,
               }));
         detailList.forEach((slot, idx) => {
           const st = slot.start;
@@ -343,37 +372,55 @@ export const App: React.FC = () => {
             et <= nowUnix ? '已完成' : st <= nowUnix ? '进行中' : '待开始';
           const feishuTitle = (slot.title || '').trim();
           const feishuOrg = (slot.organizer || '').trim();
+          const feishuOrgId = (slot.organizerId || '').trim();
+          const feishuOrgAvatar = (slot.organizerAvatar || '').trim();
+          const feishuOrgNick = (slot.organizerNick || '').trim();
+          const feishuDept = (slot.department || '').trim();
           const feishuMno = (slot.meetingNo || '').trim();
+          const resolvedMno = (matched?.meetingNo || feishuMno || '').trim();
+          const isMine = Boolean(matched?.isMine || slot.isMine);
           liveSlots.push({
             id: matched ? `db-${matched.id}` : `fs-${rm.id}-${idx}`,
             roomId: rm.id,
             roomName: rm.name,
+            roomCapacity: rm.capacity || 0,
             campus: rm.campus || '默认职场',
             date: dateStr,
             startHour: sH,
             durationHours: dur,
-            title: matched ? matched.title : feishuTitle || '飞书已约（未公开主题）',
+            title: matched ? matched.title : feishuTitle || '已预定',
             organizer: matched ? matched.organizer : feishuOrg || '飞书用户',
+            organizerId: (matched?.organizerId || feishuOrgId || '').trim() || undefined,
+            organizerAvatar: (matched?.organizerAvatar || feishuOrgAvatar || '').trim() || undefined,
+            organizerNick: (matched?.organizerNick || feishuOrgNick || '').trim() || undefined,
             department: matched
-              ? matched.department
-              : feishuMno
-              ? `飞书日历 · ${feishuMno}`
-              : '飞书日历',
+              ? matched.department || feishuDept || '未分配部门'
+              : feishuDept || '未分配部门',
+            meetingNo: resolvedMno || undefined,
             attendeeCount: 0,
             source: matched ? 'meeting_elf' : 'lark_app',
             isSensitive: matched ? matched.isSensitive : false,
+            isMine,
             isRecurring: false,
             status: (matched?.status as RoomSlotBooking['status']) || computedStatus,
             hasMinutes: Boolean(matched || feishuMno),
           });
         });
       });
+      roomsDateCacheRef.current.set(dateStr, {
+        fetchedAt: Date.now(),
+        rooms: mappedRooms,
+        slots: liveSlots,
+      });
       setBookings(liveSlots);
-      writeSessionCache('me_cache_slots_v2', { date: dateStr, slots: liveSlots });
+      writeSessionCache('me_cache_slots_v4', { date: dateStr, slots: liveSlots });
     } catch (err) {
+      if (reqId !== roomsReqSeqRef.current) return;
       setRoomsError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingRooms(false);
+      if (reqId === roomsReqSeqRef.current) {
+        setLoadingRooms(false);
+      }
     }
   }, []);
 
@@ -614,8 +661,17 @@ export const App: React.FC = () => {
           roomsError={roomsError}
           roleMeta={roleMeta}
           selfOpenId={sessionInfo?.selfId || ''}
+          selfAvatar={sessionInfo?.avatar || ''}
+          selfNickname={sessionInfo?.nickname || ''}
+          selfDeptPath={sessionInfo?.deptPath || ''}
+          selfTopDept={sessionInfo?.topDepartment || ''}
+          topDepartments={sessionInfo?.topDepartments || []}
           quickContacts={sessionInfo?.quickContacts || []}
+          isAdmin={role === 'governance_admin'}
           isMobile={isMobileMode}
+          controlledSubTab={bookingSubTab}
+          onChangeSubTab={setBookingSubTab}
+          hideDesktopSubTabs={isEmployeeOnlyView && !isMobileMode}
           onChangeDate={handleDateChange}
           onRefreshRooms={() => void loadRoomsForDate(selectedDate, true)}
           onBookingCreated={async () => {
@@ -695,6 +751,10 @@ export const App: React.FC = () => {
           bookings={bookings}
           qcRecords={qcRecords}
           roleMeta={roleMeta}
+          selectedDate={selectedDate}
+          loadingRooms={loadingRooms}
+          onChangeDate={handleDateChange}
+          onRefreshRooms={() => void loadRoomsForDate(selectedDate, true)}
           onToast={pushToast}
         />
       )}
@@ -907,45 +967,82 @@ export const App: React.FC = () => {
             style={{ width: 30, height: 30, borderRadius: 8, objectFit: 'contain' }}
           />
           <span>会议精灵 · AI 会议质检</span>
-          {sysStatus?.feishuReady ? (
-            <span className="tag tag-green">
-              <CheckCircle2 size={12} /> 飞书已连通（{sysStatus.buildingsCount} 职场 / {sysStatus.roomsCount} 间）
-            </span>
-          ) : (
-            <span className="tag tag-orange">飞书状态检测中</span>
-          )}
-          {sysStatus && !sysStatus.aiEngine.llmConfigured && (
-            <span
-              className="tag tag-orange"
-              title="请在 K8s meeting-elf-llm-secret 中填入 OPENAI_API_KEY 后重启 meeting-elf-ai"
-            >
-              <AlertTriangle size={12} /> 大模型 Key 未配置（当前为规则降级模式）
-            </span>
-          )}
-          {sysStatus?.aiEngine.llmConfigured && (
-            <span className="tag tag-purple">
-              <Sparkles size={12} /> A组 LLM：{sysStatus.aiEngine.llmModel}
-            </span>
-          )}
-          {sysStatus?.aiShadow?.enabled && (
-            <span
-              className={`tag ${sysStatus.aiShadow.connected ? 'tag-blue' : 'tag-orange'}`}
-              title="三裁判民主投票团（3 × DeepSeek-v4.1-flash 独立席位对照主检 Qwen4-Max 投票）"
-            >
-              <Cpu size={12} /> 三裁判团：3× {sysStatus.aiShadow.llmModel || 'deepseek-v4.1-flash-1017'}
-              {sysStatus.aiShadow.connected ? '（已连通）' : '（启动中）'}
-            </span>
-          )}
+          {isEmployeeOnlyView && !isMobileMode ? (
+            <nav className="topbar-nav" aria-label="主导航">
+              <button
+                type="button"
+                className={`topbar-nav-btn ${activeNav === 'booking' && bookingSubTab === 'matrix' ? 'active' : ''}`}
+                onClick={() => {
+                  setBookingSubTab('matrix');
+                  navigateTo('booking');
+                }}
+              >
+                <Building2 size={15} /> 会议室（{rooms.length}）
+              </button>
+              <button
+                type="button"
+                className={`topbar-nav-btn ${activeNav === 'booking' && bookingSubTab === 'mine' ? 'active' : ''}`}
+                onClick={() => {
+                  setBookingSubTab('mine');
+                  navigateTo('booking');
+                }}
+              >
+                <Calendar size={15} /> 我的预约与历史日程（{myBookings.length}）
+              </button>
+              <button
+                type="button"
+                className={`topbar-nav-btn ${activeNav === 'qc_user' ? 'active' : ''}`}
+                onClick={() => navigateTo('qc_user')}
+              >
+                <Sparkles size={15} /> AI 会议质检
+                {qcRecords.length > 0 ? `（${qcRecords.length}）` : ''}
+              </button>
+            </nav>
+          ) : !isEmployeeOnlyView ? (
+            <>
+              {sysStatus?.feishuReady ? (
+                <span className="tag tag-green">
+                  <CheckCircle2 size={12} /> 飞书已连通（{sysStatus.buildingsCount} 职场 / {sysStatus.roomsCount} 间）
+                </span>
+              ) : (
+                <span className="tag tag-orange">飞书状态检测中</span>
+              )}
+              {sysStatus && !sysStatus.aiEngine.llmConfigured && (
+                <span
+                  className="tag tag-orange"
+                  title="请在 K8s meeting-elf-llm-secret 中填入 OPENAI_API_KEY 后重启 meeting-elf-ai"
+                >
+                  <AlertTriangle size={12} /> 大模型 Key 未配置（当前为规则降级模式）
+                </span>
+              )}
+              {sysStatus?.aiEngine.llmConfigured && (
+                <span className="tag tag-purple">
+                  <Sparkles size={12} /> A组 LLM：{sysStatus.aiEngine.llmModel}
+                </span>
+              )}
+              {sysStatus?.aiShadow?.enabled && (
+                <span
+                  className={`tag ${sysStatus.aiShadow.connected ? 'tag-blue' : 'tag-orange'}`}
+                  title="三裁判民主投票团（3 × DeepSeek-v4.1-flash 独立席位对照主检 Qwen4-Max 投票）"
+                >
+                  <Cpu size={12} /> 三裁判团：3× {sysStatus.aiShadow.llmModel || 'deepseek-v4.1-flash-1017'}
+                  {sysStatus.aiShadow.connected ? '（已连通）' : '（启动中）'}
+                </span>
+              )}
+            </>
+          ) : null}
         </div>
 
         <div className="topbar-controls">
-          <button
-            className={`btn btn-sm ${mobilePreview ? 'btn-primary' : ''}`}
-            onClick={() => setMobilePreview((v) => !v)}
-          >
-            {mobilePreview ? <Monitor size={14} /> : <Smartphone size={14} />}
-            {mobilePreview ? '桌面视图' : 'H5 预览'}
-          </button>
+          {isRealAdmin && (
+            <button
+              className={`btn btn-sm ${mobilePreview ? 'btn-primary' : ''}`}
+              onClick={() => setMobilePreview((v) => !v)}
+            >
+              {mobilePreview ? <Monitor size={14} /> : <Smartphone size={14} />}
+              {mobilePreview ? '桌面视图' : 'H5 预览'}
+            </button>
+          )}
 
           {/* 身份与权限胶囊 */}
           <div style={{ position: 'relative' }}>
@@ -998,7 +1095,7 @@ export const App: React.FC = () => {
       )}
 
       <div className="app-body">
-        {!isMobileMode && (
+        {!isMobileMode && !isEmployeeOnlyView && (
           <aside className="sidebar">
             <div className="sidebar-group-title">用户端</div>
             <button

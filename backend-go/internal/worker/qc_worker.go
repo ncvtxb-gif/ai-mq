@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	ProbeQueueKey       = "meeting_elf:qc:fast_probe_zset"
-	WorkerHeartbeatPfx  = "meeting_elf:qc:worker_hb:"
-	ActiveJobsHashKey   = "meeting_elf:qc:active_jobs"
+	ProbeQueueKey      = "meeting_elf:qc:fast_probe_zset"
+	WorkerHeartbeatPfx = "meeting_elf:qc:worker_hb:"
+	ActiveJobsHashKey  = "meeting_elf:qc:active_jobs"
+	JobTraceKeyPfx     = "meeting_elf:qc:job_trace:"
 )
 
 // 阶梯快探测间隔：覆盖散会后 30s 到 45 分钟，配合 60s 数据库兜底巡检，确保提前散会与拖堂均可自动触发
@@ -53,13 +54,29 @@ var (
 	casualCallRegex  = regexp.MustCompile(`^\S+和\S+的通话$`)
 )
 
+type LiveNodeTrace struct {
+	Status    string `json:"status"` // idle | running | passed | blocked | error
+	StartedAt int64  `json:"startedAt,omitempty"`
+	ElapsedMs int64  `json:"elapsedMs,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Badge     string `json:"badge,omitempty"`
+	PodName   string `json:"podName,omitempty"`
+}
+
 type ActiveQCJob struct {
-	MeetingID int64  `json:"meetingId"`
-	Title     string `json:"title"`
-	RoomName  string `json:"roomName"`
-	Stage     string `json:"stage"`
-	PodName   string `json:"podName"`
-	StartedAt int64  `json:"startedAt"`
+	MeetingID   int64                    `json:"meetingId"`
+	MeetingNo   string                   `json:"meetingNo,omitempty"`
+	Title       string                   `json:"title"`
+	RoomName    string                   `json:"roomName"`
+	Stage       string                   `json:"stage"`
+	CurrentNode string                   `json:"currentNode,omitempty"`
+	PodName     string                   `json:"podName"`
+	StartedAt   int64                    `json:"startedAt"`
+	UpdatedAt   int64                    `json:"updatedAt,omitempty"`
+	Finished    bool                     `json:"finished,omitempty"`
+	FinalStatus string                   `json:"finalStatus,omitempty"` // passed | blocked | error
+	QCID        int64                    `json:"qcId,omitempty"`
+	Nodes       map[string]LiveNodeTrace `json:"nodes,omitempty"`
 }
 
 type WorkerHeartbeat struct {
@@ -79,11 +96,13 @@ type WorkerHeartbeat struct {
 }
 
 type QCWorker struct {
-	cfg    *config.Config
-	store  *db.Store
-	rdb    *redis.Client
-	feishu *feishu.Client
-	http   *http.Client
+	cfg     *config.Config
+	store   *db.Store
+	rdb     *redis.Client
+	feishu  *feishu.Client
+	http    *http.Client
+	memory  *MemoryEngine
+	archive *OpenSearchArchive
 	// 影子组调用 Agent，多轮推理耗时更长，单独放宽超时
 	shadowHTTP *http.Client
 
@@ -121,11 +140,15 @@ func NewQCWorker(cfg *config.Config, store *db.Store, rdb *redis.Client, fs *fei
 		MaxConnsPerHost:     100,
 		IdleConnTimeout:     90 * time.Second,
 	}
+	memEng := NewMemoryEngine(cfg, store, rdb)
+	archEng := NewOpenSearchArchive(cfg, store, memEng)
 	return &QCWorker{
 		cfg:        cfg,
 		store:      store,
 		rdb:        rdb,
 		feishu:     fs,
+		memory:     memEng,
+		archive:    archEng,
 		http:       &http.Client{Timeout: 105 * time.Second, Transport: highConcTransport},
 		shadowHTTP: &http.Client{Timeout: 300 * time.Second, Transport: highConcTransport},
 		maxSlots:   maxSlots,
@@ -135,6 +158,14 @@ func NewQCWorker(cfg *config.Config, store *db.Store, rdb *redis.Client, fs *fei
 		startedAt:  time.Now(),
 		activeJobs: map[int64]ActiveQCJob{},
 	}
+}
+
+func (w *QCWorker) Memory() *MemoryEngine {
+	return w.memory
+}
+
+func (w *QCWorker) Archive() *OpenSearchArchive {
+	return w.archive
 }
 
 func (w *QCWorker) ScheduleFastProbe(ctx context.Context, meetingID int64, runAt time.Time, attempt int) error {
@@ -148,7 +179,24 @@ func (w *QCWorker) ScheduleFastProbe(ctx context.Context, meetingID int64, runAt
 	}).Err()
 }
 
+func (w *QCWorker) persistJobTraceLocked(ctx context.Context, job ActiveQCJob, writeActiveHash bool) {
+	if w.rdb == nil || job.MeetingID <= 0 {
+		return
+	}
+	b, err := json.Marshal(job)
+	if err != nil {
+		return
+	}
+	if writeActiveHash && !job.Finished {
+		_ = w.rdb.HSet(ctx, ActiveJobsHashKey, strconv.FormatInt(job.MeetingID, 10), b).Err()
+		_ = w.rdb.Expire(ctx, ActiveJobsHashKey, 15*time.Minute).Err()
+	}
+	// 单独保留 10 分钟完整实时轨迹，便于前端追踪正在执行及刚刚完成的任务
+	_ = w.rdb.Set(ctx, JobTraceKeyPfx+strconv.FormatInt(job.MeetingID, 10), b, 10*time.Minute).Err()
+}
+
 func (w *QCWorker) setActiveJob(ctx context.Context, meetingID int64, title, roomName, stage string) {
+	nowSec := time.Now().Unix()
 	w.activeMu.Lock()
 	job, exists := w.activeJobs[meetingID]
 	if !exists {
@@ -157,8 +205,12 @@ func (w *QCWorker) setActiveJob(ctx context.Context, meetingID int64, title, roo
 			Title:     title,
 			RoomName:  roomName,
 			PodName:   w.cfg.PodName,
-			StartedAt: time.Now().Unix(),
+			StartedAt: nowSec,
+			Nodes:     map[string]LiveNodeTrace{},
 		}
+	}
+	if job.Nodes == nil {
+		job.Nodes = map[string]LiveNodeTrace{}
 	}
 	if title != "" {
 		job.Title = title
@@ -166,16 +218,146 @@ func (w *QCWorker) setActiveJob(ctx context.Context, meetingID int64, title, roo
 	if roomName != "" {
 		job.RoomName = roomName
 	}
-	job.Stage = stage
+	if stage != "" {
+		job.Stage = stage
+	}
+	job.UpdatedAt = nowSec
 	w.activeJobs[meetingID] = job
+	snap := job
 	w.activeMu.Unlock()
 
-	if w.rdb != nil {
-		if b, err := json.Marshal(job); err == nil {
-			_ = w.rdb.HSet(ctx, ActiveJobsHashKey, strconv.FormatInt(meetingID, 10), b).Err()
-			_ = w.rdb.Expire(ctx, ActiveJobsHashKey, 15*time.Minute).Err()
+	w.persistJobTraceLocked(ctx, snap, true)
+}
+
+func (w *QCWorker) updateJobNode(
+	ctx context.Context,
+	meetingID int64,
+	nodeID, status, detail, badge, podName string,
+	elapsedMs int64,
+	stageLabel string,
+) {
+	if meetingID <= 0 || nodeID == "" {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	nowSec := nowMs / 1000
+
+	w.activeMu.Lock()
+	job, exists := w.activeJobs[meetingID]
+	isActive := exists
+	if !exists && w.rdb != nil {
+		// 异步三裁判等收尾阶段，任务可能已从 activeJobs 移出，从 Redis 轨迹键读回继续更新
+		if raw, err := w.rdb.Get(ctx, JobTraceKeyPfx+strconv.FormatInt(meetingID, 10)).Bytes(); err == nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &job)
 		}
 	}
+	if job.MeetingID == 0 {
+		job.MeetingID = meetingID
+		job.PodName = w.cfg.PodName
+		job.StartedAt = nowSec
+	}
+	if job.Nodes == nil {
+		job.Nodes = map[string]LiveNodeTrace{}
+	}
+	prev := job.Nodes[nodeID]
+	next := LiveNodeTrace{
+		Status:    status,
+		StartedAt: prev.StartedAt,
+		ElapsedMs: elapsedMs,
+		Detail:    detail,
+		Badge:     badge,
+		PodName:   podName,
+	}
+	if next.PodName == "" {
+		next.PodName = prev.PodName
+	}
+	if status == "running" {
+		if next.StartedAt == 0 {
+			next.StartedAt = nowMs
+		}
+	} else if next.ElapsedMs <= 0 && next.StartedAt > 0 {
+		if diff := nowMs - next.StartedAt; diff > 0 {
+			next.ElapsedMs = diff
+		}
+	}
+	job.Nodes[nodeID] = next
+	if status == "running" || status == "blocked" || status == "error" || job.CurrentNode == "" {
+		job.CurrentNode = nodeID
+	} else if status == "passed" {
+		job.CurrentNode = nodeID
+	}
+	if stageLabel != "" {
+		job.Stage = stageLabel
+	}
+	job.UpdatedAt = nowSec
+	if isActive {
+		w.activeJobs[meetingID] = job
+	}
+	snap := job
+	w.activeMu.Unlock()
+
+	w.persistJobTraceLocked(ctx, snap, isActive)
+}
+
+func (w *QCWorker) finishJobTrace(ctx context.Context, meetingID int64, finalStatus string, qcID int64, stageLabel string) {
+	if meetingID <= 0 {
+		return
+	}
+	nowSec := time.Now().Unix()
+	w.activeMu.Lock()
+	job, exists := w.activeJobs[meetingID]
+	if !exists && w.rdb != nil {
+		if raw, err := w.rdb.Get(ctx, JobTraceKeyPfx+strconv.FormatInt(meetingID, 10)).Bytes(); err == nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &job)
+		}
+	}
+	if job.MeetingID == 0 {
+		w.activeMu.Unlock()
+		return
+	}
+	job.Finished = true
+	job.FinalStatus = finalStatus
+	if qcID > 0 {
+		job.QCID = qcID
+	}
+	if stageLabel != "" {
+		job.Stage = stageLabel
+	}
+	job.UpdatedAt = nowSec
+	if exists {
+		w.activeJobs[meetingID] = job
+	}
+	snap := job
+	w.activeMu.Unlock()
+
+	w.persistJobTraceLocked(ctx, snap, false)
+}
+
+func (w *QCWorker) GetJobTrace(ctx context.Context, meetingID int64) (*ActiveQCJob, bool) {
+	if meetingID <= 0 {
+		return nil, false
+	}
+	if w.rdb != nil {
+		if raw, err := w.rdb.Get(ctx, JobTraceKeyPfx+strconv.FormatInt(meetingID, 10)).Bytes(); err == nil && len(raw) > 0 {
+			var job ActiveQCJob
+			if json.Unmarshal(raw, &job) == nil && job.MeetingID > 0 {
+				return &job, true
+			}
+		}
+		if raw, err := w.rdb.HGet(ctx, ActiveJobsHashKey, strconv.FormatInt(meetingID, 10)).Bytes(); err == nil && len(raw) > 0 {
+			var job ActiveQCJob
+			if json.Unmarshal(raw, &job) == nil && job.MeetingID > 0 {
+				return &job, true
+			}
+		}
+	}
+	w.activeMu.RLock()
+	job, ok := w.activeJobs[meetingID]
+	w.activeMu.RUnlock()
+	if ok {
+		return &job, true
+	}
+	return nil, false
 }
 
 func (w *QCWorker) clearActiveJob(ctx context.Context, meetingID int64) {
@@ -239,6 +421,9 @@ func (w *QCWorker) StartLoop(ctx context.Context) {
 	defer hbTicker.Stop()
 
 	w.publishHeartbeat(ctx)
+	if w.memory != nil {
+		w.memory.StartBackground(ctx)
+	}
 	log.Printf("[qc-worker] 静默热备并发池已启动 pod=%s group=%s maxSlots=%d shadowMax=%d feishuQPS=%d",
 		w.cfg.PodName, w.cfg.WorkerPoolGroup, w.maxSlots, w.shadowMax, w.cfg.FeishuQPSLimit)
 
@@ -420,10 +605,22 @@ func (w *QCWorker) executeProbe(ctx context.Context, task ProbeTask) {
 
 	defer w.clearActiveJob(ctx, task.MeetingID)
 	w.setActiveJob(ctx, task.MeetingID, title, roomName, "探测飞书智能纪要")
+	w.activeMu.Lock()
+	if j, ok := w.activeJobs[task.MeetingID]; ok {
+		j.MeetingNo = meetingNo
+		w.activeJobs[task.MeetingID] = j
+	}
+	w.activeMu.Unlock()
+	w.updateJobNode(ctx, task.MeetingID, "trigger", "passed", fmt.Sprintf("散会快探队列命中（第 %d 次探测 · 会议号 %s）", task.Attempt+1, meetingNo), fmt.Sprintf("第%d次", task.Attempt+1), w.cfg.PodName, 12, "探测飞书智能纪要")
+	w.updateJobNode(ctx, task.MeetingID, "worker_pool", "passed", fmt.Sprintf("热备 Worker 抢占槽位并加分布式锁（%s）", w.cfg.PodName), "已分配", w.cfg.PodName, 8, "探测飞书智能纪要")
+	w.updateJobNode(ctx, task.MeetingID, "feishu_fetch", "running", fmt.Sprintf("正在通过飞书令牌桶拉取会议 %s 的智能纪要与逐字稿…", meetingNo), "拉取中", w.cfg.PodName, 0, "飞书拉取与限流阀")
 
 	// 前置硬过滤检查
 	if reason := w.CheckHardFilter(ctx, title, "", humanInvited, int(endAt.Sub(startAt).Minutes()), manualSensitive); reason != "" {
-		_, _ = w.SaveExcludedRecord(ctx, task.MeetingID, deptName, topicLabel, reason)
+		w.updateJobNode(ctx, task.MeetingID, "feishu_fetch", "passed", "已跳过拉取（前置规则匹配）", "跳过", w.cfg.PodName, 5, "硬过滤与质量门控")
+		w.updateJobNode(ctx, task.MeetingID, "hard_gate", "blocked", "0 Token 硬过滤拦截："+reason, "已拦截", w.cfg.PodName, 5, "硬过滤拦截")
+		qcID, _ := w.SaveExcludedRecord(ctx, task.MeetingID, deptName, topicLabel, reason)
+		w.finishJobTrace(ctx, task.MeetingID, "blocked", qcID, "硬过滤拦截："+reason)
 		return
 	}
 
@@ -448,10 +645,12 @@ func (w *QCWorker) executeProbe(ctx context.Context, task ProbeTask) {
 			if state == "ongoing" {
 				_, _ = w.store.Pool.Exec(ctx, `UPDATE meetings SET status = '进行中', updated_at = NOW() WHERE id = $1 AND status = '待开始'`, task.MeetingID)
 			}
+			w.updateJobNode(ctx, task.MeetingID, "feishu_fetch", "idle", "会议仍在进行中或尚未散会，等待下次探测", "等待中", w.cfg.PodName, int64(ms), "等待会议结束")
 			return
 		}
 		log.Printf("[qc-probe] pod=%s meeting=%d no=%s attempt=%d state=%s err=%s", w.cfg.PodName, task.MeetingID, meetingNo, task.Attempt+1, state, errMsg)
 		w.store.RecordTaskRun(ctx, task.MeetingID, "fast_probe", task.Attempt+1, "probe_minutes", "retry_wait", state+": "+errMsg, ms)
+		w.updateJobNode(ctx, task.MeetingID, "feishu_fetch", "running", fmt.Sprintf("智能纪要暂未就绪（%s），已排入重试队列", state), "等待纪要", w.cfg.PodName, int64(ms), "等待飞书纪要生成")
 		if state == "waiting_summary" {
 			// 智能纪要正在生成中，30s 后快速重试
 			_ = w.ScheduleFastProbe(ctx, task.MeetingID, time.Now().Add(30*time.Second), task.Attempt+1)
@@ -466,7 +665,7 @@ func (w *QCWorker) executeProbe(ctx context.Context, task ProbeTask) {
 
 	log.Printf("[qc-probe] pod=%s meeting=%d no=%s 命中独立智能纪要 mode=%s actualMins=%d humans=%d", w.cfg.PodName, task.MeetingID, meetingNo, fetched.SourceMode, fetched.ActualMinutes, fetched.HumanAttendees)
 	w.store.RecordTaskRun(ctx, task.MeetingID, "fast_probe", task.Attempt+1, "probe_minutes", "success", "已拉取独立智能纪要("+fetched.SourceMode+")", ms)
-	w.setActiveJob(ctx, task.MeetingID, title, roomName, "AI 评分与全员推送")
+	w.updateJobNode(ctx, task.MeetingID, "feishu_fetch", "passed", fmt.Sprintf("双源拉取成功（模式 %s · 实到 %d 人 · 时长 %d 分钟）", fetched.SourceMode, fetched.HumanAttendees, fetched.ActualMinutes), fetched.SourceMode, w.cfg.PodName, int64(ms), "硬过滤与质量门控")
 	transcriptURL := ""
 	if fetched.TranscriptDocToken != "" {
 		transcriptURL = fmt.Sprintf("https://feishu.cn/docx/%s", fetched.TranscriptDocToken)
@@ -616,15 +815,69 @@ type EvaluateMeetingInput struct {
 }
 
 func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInput) (map[string]any, error) {
-	// 1. 结合纪要正文 + 逐字稿的完整硬过滤检查
+	// 若由手动拉取/重跑直接进入 EvaluateAndPersist，确保在途任务表也有记录并补齐前置节点
+	if in.MeetingID > 0 {
+		w.activeMu.RLock()
+		_, alreadyActive := w.activeJobs[in.MeetingID]
+		w.activeMu.RUnlock()
+		if !alreadyActive {
+			w.setActiveJob(ctx, in.MeetingID, in.Title, "", "硬过滤与质量门控")
+			defer w.clearActiveJob(ctx, in.MeetingID)
+			w.updateJobNode(ctx, in.MeetingID, "trigger", "passed", "手动触发或自动队列触发质检", "已触发", w.cfg.PodName, 5, "")
+			w.updateJobNode(ctx, in.MeetingID, "worker_pool", "passed", fmt.Sprintf("执行节点：%s", w.cfg.PodName), "已分配", w.cfg.PodName, 5, "")
+			w.updateJobNode(ctx, in.MeetingID, "feishu_fetch", "passed", fmt.Sprintf("纪要已就绪（模式 %s · 实到 %d 人）", in.SourceMode, in.HumanAttended), "已就绪", w.cfg.PodName, 10, "")
+		}
+	}
+	// 1. 两层三态安全门控（L1 0-Token 快筛 + L2 轻量 AI 语义复核 + 切片级局部遮蔽）
+	w.updateJobNode(ctx, in.MeetingID, "hard_gate", "running", "正在执行 0-Token 硬过滤与 AI 三态敏感语义复核…", "校验中", w.cfg.PodName, 0, "硬过滤与智能安全门控")
 	filterText := in.RawTranscript
 	if in.VerbatimTranscript != "" {
 		filterText = filterText + "\n" + in.VerbatimTranscript
 	}
-	if reason := w.CheckHardFilter(ctx, in.Title, filterText, in.HumanInvited, in.ActualMins, in.ManualSensitive); reason != "" {
-		id, err := w.SaveExcludedRecord(ctx, in.MeetingID, in.DeptName, in.TopicLabel, reason)
-		return map[string]any{"qcId": id, "status": "不质检", "excludeReason": reason}, err
+	gateRes := w.EvaluateSensitiveGate(ctx, SensitiveGateInput{
+		Title:           in.Title,
+		Transcript:      filterText,
+		DeptName:        in.DeptName,
+		HumanCount:      in.HumanInvited,
+		DurationMins:    in.ActualMins,
+		ManualSensitive: in.ManualSensitive,
+	})
+	if gateRes.Blocked {
+		id, err := w.SaveExcludedRecord(ctx, in.MeetingID, in.DeptName, in.TopicLabel, gateRes.Reason)
+		w.updateJobNode(ctx, in.MeetingID, "hard_gate", "blocked", gateRes.Reason, "已拦截", w.cfg.PodName, maxInt64(10, gateRes.LatencyMs), "安全门控拦截")
+		w.finishJobTrace(ctx, in.MeetingID, "blocked", id, gateRes.Reason)
+		// 即便敏感/保密会不质检，也按合规留痕异步归档全文，同时硬锁 recall_allowed=false 彻底阻断跨会 AI 召回
+		if w.archive != nil && in.MeetingID > 0 && (strings.TrimSpace(in.RawTranscript) != "" || strings.TrimSpace(in.VerbatimTranscript) != "") {
+			go func(req ArchiveMeetingRequest) {
+				actx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_ = w.archive.ArchiveMeeting(actx, req)
+			}(ArchiveMeetingRequest{
+				MeetingID:         in.MeetingID,
+				Title:             in.Title,
+				DeptName:          in.DeptName,
+				TopicID:           in.TopicID,
+				TopicLabel:        in.TopicLabel,
+				MeetingDate:       time.Now().Format("2006-01-02"),
+				AttendeeOpenIDs:   in.RecipientOpenIDs,
+				AttendeeNames:     in.AttendeeNames,
+				SummaryText:       "敏感/保密会议（已封存，禁止 AI 语义召回）",
+				RawTranscript:     in.RawTranscript,
+				VerbatimText:      in.VerbatimTranscript,
+				SensitivityLevel:  gateRes.SensitivityLevel,
+				SensitivityReason: gateRes.Reason,
+				RecallAllowed:     false,
+			})
+		}
+		return map[string]any{"qcId": id, "status": "不质检", "excludeReason": gateRes.Reason, "gateVerdict": gateRes}, err
 	}
+	gateBadge := "已放行"
+	if gateRes.Verdict == "PARTIAL_SENSITIVE" {
+		gateBadge = "局部遮蔽放行"
+	} else if gateRes.Verdict == "FALSE_POSITIVE" {
+		gateBadge = "AI误报放行"
+	}
+	w.updateJobNode(ctx, in.MeetingID, "hard_gate", "passed", fmt.Sprintf("%s（时长 %d 分钟 · 参会 %d 人）", gateRes.Reason, in.ActualMins, in.HumanAttended), gateBadge, w.cfg.PodName, maxInt64(10, gateRes.LatencyMs), "双路语义召回与主检质检中")
 
 	sourceMode := in.SourceMode
 	if sourceMode == "" {
@@ -703,6 +956,27 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 		gateMinChars = 150
 	}
 	wm := w.store.GetWeightMatrix(ctx)
+	// 2.5 双路语义上下文预召回（每场会议仅算 1 次查询向量 + 1 次 OpenSearch 混合检索，主检与三裁判复用）
+	memCfg := w.store.GetMemoryConfig(ctx)
+	var queryEmb []float32
+	if w.memory != nil {
+		queryEmb = w.memory.GetQueryEmbeddingCached(ctx, memCfg, in.Title+" "+in.TopicLabel+" "+filterText)
+	}
+	var relatedMeetings []RelatedMeetingHit
+	if w.archive != nil && memCfg.ArchiveRecallEnabled {
+		relatedMeetings = w.archive.SearchRelatedMeetings(ctx, RelatedMeetingSearchInput{
+			CurrentMeetingID: in.MeetingID,
+			Title:            in.Title,
+			DeptName:         in.DeptName,
+			TopicID:          in.TopicID,
+			TopicLabel:       in.TopicLabel,
+			AttendeeOpenIDs:  in.RecipientOpenIDs,
+			QueryText:        filterText,
+			QueryEmbedding:   queryEmb,
+			Limit:            memCfg.ArchiveTopMeetings,
+		})
+	}
+
 	aiReq := map[string]any{
 		"request_id":      fmt.Sprintf("req_%d", time.Now().UnixNano()),
 		"idempotency_key": idemKey,
@@ -731,18 +1005,27 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 			"enabled":          len(priorSummaries) > 0,
 			"recent_summaries": priorSummaries,
 		},
+		"related_meetings": relatedMeetings,
 		"standard": map[string]any{
 			"version":            wm.Version,
 			"gate_min_chars":     gateMinChars,
 			"type_weight_matrix": wm.ToPythonMap(),
 		},
+		"_topic_id":            in.TopicID,
+		"_query_embedding":     queryEmb,
+		"_record_memory_event": true,
 	}
 
+	w.updateJobNode(ctx, in.MeetingID, "ai_primary", "running", fmt.Sprintf("正在调用主检 Agent 对 %d 字纪要进行 6 维深度评分与原文锚定…", effectiveChars), "推理中", "", 0, "主检 Agent 深度质检中")
+	aiStarted := time.Now()
 	aiResp, err := w.CallPythonEngine(ctx, w.EnrichAgentPayload(ctx, "primary", aiReq, in.Title, in.RawTranscript))
 	if err != nil {
 		w.store.RecordTaskRun(ctx, in.MeetingID, "evaluate", 1, "llm_eval", "failed", err.Error(), 0)
+		w.updateJobNode(ctx, in.MeetingID, "ai_primary", "error", "主检引擎调用失败："+err.Error(), "失败", "", time.Since(aiStarted).Milliseconds(), "主检引擎异常")
+		w.finishJobTrace(ctx, in.MeetingID, "error", 0, "主检引擎异常")
 		return nil, err
 	}
+	aiElapsed := time.Since(aiStarted).Milliseconds()
 
 	// 4. 事务落库双轨评分与摘要
 	statusStr := "已质检"
@@ -757,6 +1040,8 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 
 	det, _ := aiResp["deterministic_result"].(map[string]any)
 	tel, _ := aiResp["telemetry"].(map[string]any)
+	primaryPod := strField(tel, "pod_name")
+	primaryModel := strField(tel, "model_name")
 
 	var totalVal *int
 	if t, ok := det["total_score"].(float64); ok {
@@ -766,6 +1051,18 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 	var gradeVal *string
 	if g, ok := det["grade"].(string); ok && g != "" {
 		gradeVal = &g
+	}
+
+	if statusStr == "信息不足" {
+		w.updateJobNode(ctx, in.MeetingID, "ai_primary", "blocked", fmt.Sprintf("纪要质量门控拦截（%s）", strField(aiResp, "insufficient_reason")), "信息不足", primaryPod, aiElapsed, "纪要信息不足")
+	} else if statusStr == "质检失败" {
+		w.updateJobNode(ctx, in.MeetingID, "ai_primary", "error", "主检 Agent 评分失败", "失败", primaryPod, aiElapsed, "主检评分失败")
+	} else {
+		badgeTxt := "已完成"
+		if gradeVal != nil && totalVal != nil {
+			badgeTxt = fmt.Sprintf("%s %d/30", *gradeVal, *totalVal)
+		}
+		w.updateJobNode(ctx, in.MeetingID, "ai_primary", "passed", fmt.Sprintf("主检完成：%s · 模型 %s · 会型 %s", badgeTxt, primaryModel, strField(aiResp, "meeting_type")), badgeTxt, primaryPod, aiElapsed, "质检落库与仲裁推送")
 	}
 	doubtfulCnt := 0
 	if d, ok := det["doubtful_count"].(float64); ok {
@@ -823,10 +1120,41 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 		return nil, err
 	}
 
-	// 沉淀单场精炼摘要供同「关联事项」下次会议只读参考
+	// 将主检 Agent 完整推理响应（含 trace_steps、reasoning_content、pod_name）同步归档至 qc_ab_runs(ab_group='primary')，供台账随时点击回放质检思考全过程
+	if rawPrimaryResp, mErr := json.Marshal(aiResp); mErr == nil {
+		pStatus := strField(aiResp, "status")
+		pMType := strField(aiResp, "meeting_type")
+		pModel := strField(tel, "model_name")
+		pQRate := floatField(tel, "quote_verified_rate")
+		pLat := intField(tel, "latency_ms")
+		if pLat <= 0 {
+			pLat = int(aiElapsed)
+		}
+		_, _ = w.store.Pool.Exec(ctx, `
+			INSERT INTO qc_ab_runs (
+				meeting_id, idempotency_key, ab_group, status, meeting_type, total_score, grade,
+				baseline_total, baseline_grade, baseline_meeting_type, doubtful_count, quote_verified_rate,
+				model_name, prompt_tokens, completion_tokens, latency_ms, error_message, response
+			) VALUES ($1,$2,'primary',$3,$4,$5,$6,$5,$6,$4,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)
+		`, in.MeetingID, idemKey, pStatus, pMType, totalVal, gradeVal, doubtfulCnt, pQRate,
+			pModel, intField(tel, "prompt_tokens"), intField(tel, "completion_tokens"), pLat,
+			strField(aiResp, "insufficient_reason"), string(rawPrimaryResp))
+	}
+
+	// 沉淀单场精炼摘要供同「关联事项」下次会议只读参考，并异步触发 OpenSearch 全文切片归档 + Agent 自动学习记忆
 	if statusStr == "已质检" {
+		var learnedSummary string
+		var learnedDecisions []string
 		if nextSum, ok := aiResp["summary_for_next_meeting"].(map[string]any); ok {
 			sumText := strField(nextSum, "summary_text")
+			learnedSummary = sumText
+			if rawDecs, ok := nextSum["key_decisions"].([]any); ok {
+				for _, d := range rawDecs {
+					if ds, ok := d.(string); ok && strings.TrimSpace(ds) != "" {
+						learnedDecisions = append(learnedDecisions, strings.TrimSpace(ds))
+					}
+				}
+			}
 			decsB, _ := json.Marshal(nextSum["key_decisions"])
 			issuesB, _ := json.Marshal(nextSum["key_open_issues"])
 			_, _ = w.store.Pool.Exec(ctx, `
@@ -839,6 +1167,43 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 			}
 		}
 		_, _ = w.store.Pool.Exec(ctx, `UPDATE meetings SET status = '已归档', updated_at = NOW() WHERE id = $1`, in.MeetingID)
+
+		// 异步全文切片归档 OpenSearch（带切片级局部遮蔽）
+		if w.archive != nil && in.MeetingID > 0 {
+			var meetingNo string
+			_ = w.store.Pool.QueryRow(ctx, `SELECT COALESCE(meeting_no,'') FROM meetings WHERE id=$1`, in.MeetingID).Scan(&meetingNo)
+			go func(req ArchiveMeetingRequest) {
+				actx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+				defer cancel()
+				_ = w.archive.ArchiveMeeting(actx, req)
+			}(ArchiveMeetingRequest{
+				MeetingID:         in.MeetingID,
+				MeetingNo:         meetingNo,
+				Title:             in.Title,
+				DeptName:          in.DeptName,
+				TopicID:           in.TopicID,
+				TopicLabel:        in.TopicLabel,
+				MeetingDate:       time.Now().Format("2006-01-02"),
+				AttendeeOpenIDs:   in.RecipientOpenIDs,
+				AttendeeNames:     in.AttendeeNames,
+				SummaryText:       learnedSummary,
+				KeyDecisions:      learnedDecisions,
+				RawTranscript:     in.RawTranscript,
+				VerbatimText:      in.VerbatimTranscript,
+				SensitivityLevel:  gateRes.SensitivityLevel,
+				SensitivityReason: gateRes.Reason,
+				RecallAllowed:     gateRes.RecallAllowed,
+				SensitiveSnippets: gateRes.SensitiveSnippets,
+			})
+		}
+
+		// 异步从本次质检中提炼候选记忆（仅非涉密可召回会议参与学习，遵循双轨二次印证晋升）
+		if w.memory != nil && gateRes.RecallAllowed {
+			w.memory.LearnFromMeetingAsync(
+				in.MeetingID, in.Title, in.DeptName, in.TopicID, in.TopicLabel,
+				learnedSummary, learnedDecisions, in.RawTranscript,
+			)
+		}
 
 		// 三裁判 Agent 交叉投票校验（B 组 Hermes + D 组 Kimi K3.1 Pro + C 组 Qwen4-Max）
 		blockPushByTribunal := false
@@ -883,8 +1248,13 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 		shadowMode := w.store.GetShadowMode(ctx)
 		if shadowMode && in.SendFeishuCard {
 			w.store.RecordTaskRun(ctx, in.MeetingID, "feishu_push", 1, "shadow_skip", "success", "灰度影子模式生效，已静默落库未推送员工飞书卡片", 0)
+			w.updateJobNode(ctx, in.MeetingID, "feishu_push", "passed", "灰度影子模式生效，已静默落库未推送飞书卡片", "影子跳过", w.cfg.PodName, 5, "质检完成（影子模式）")
+		} else if blockPushByTribunal {
+			w.updateJobNode(ctx, in.MeetingID, "feishu_push", "blocked", "三裁判争议触发阻断推送，已转入人工复核队列", "已阻断", w.cfg.PodName, 5, "争议阻断推送")
 		}
 		if !shadowMode && !blockPushByTribunal && in.SendFeishuCard && w.cfg.FeishuReady() && gradeVal != nil && totalVal != nil {
+			w.updateJobNode(ctx, in.MeetingID, "feishu_push", "running", "正在向全体参会人推送飞书互动质检卡片…", "推送中", w.cfg.PodName, 0, "推送飞书互动卡片")
+			pushStarted := time.Now()
 			recipients := []string{}
 			seen := map[string]bool{}
 			addTarget := func(id string) {
@@ -990,20 +1360,38 @@ func (w *QCWorker) EvaluateAndPersist(ctx context.Context, in EvaluateMeetingInp
 				msgJSON, _ := json.Marshal(sentMsgIDs)
 				_, _ = w.store.Pool.Exec(ctx, `UPDATE qc_records SET feishu_card_msg_ids = $1::jsonb WHERE id = $2`, string(msgJSON), qcID)
 				w.store.RecordTaskRun(ctx, in.MeetingID, "push_card", 1, "push_card", "success", fmt.Sprintf("已推送给 %d/%d 位参会人", len(sentMsgIDs), len(recipients)), 0)
+				w.updateJobNode(ctx, in.MeetingID, "feishu_push", "passed", fmt.Sprintf("已向 %d/%d 位参会人推送飞书互动质检卡片", len(sentMsgIDs), len(recipients)), fmt.Sprintf("%d/%d人", len(sentMsgIDs), len(recipients)), w.cfg.PodName, time.Since(pushStarted).Milliseconds(), "质检与全员推送已完成")
 			} else if firstErr != "" {
 				w.store.RecordTaskRun(ctx, in.MeetingID, "push_card", 1, "push_card", "failed", fmt.Sprintf("0/%d 成功: %s", len(recipients), firstErr), 0)
+				w.updateJobNode(ctx, in.MeetingID, "feishu_push", "error", fmt.Sprintf("飞书推送失败(0/%d): %s", len(recipients), firstErr), "推送失败", w.cfg.PodName, time.Since(pushStarted).Milliseconds(), "飞书推送异常")
+			} else {
+				w.updateJobNode(ctx, in.MeetingID, "feishu_push", "passed", "无目标收件人，跳过飞书卡片推送", "无需推送", w.cfg.PodName, time.Since(pushStarted).Milliseconds(), "质检已完成")
 			}
 		}
+		finalSt := "passed"
+		if blockPushByTribunal {
+			finalSt = "blocked"
+		}
+		w.finishJobTrace(ctx, in.MeetingID, finalSt, qcID, "质检流水线已完成")
+	} else {
+		fSt := "blocked"
+		if statusStr == "质检失败" {
+			fSt = "error"
+		}
+		w.finishJobTrace(ctx, in.MeetingID, fSt, qcID, statusStr)
 	}
 
 	w.store.RecordTaskRun(ctx, in.MeetingID, "evaluate", 1, "llm_eval", "success", statusStr, intField(tel, "latency_ms"))
 	return map[string]any{"qcId": qcID, "qcCode": qcCode, "status": statusStr, "result": aiResp}, nil
 }
 
-// EnrichAgentPayload 根据数据库最新 Agent 绑定配置（OpenAI 兼容供应商 + 模型 + 温度 + 角色审查提示词）与企业训练样本，动态注入单次推理载荷（无需重启 Pod）
+// EnrichAgentPayload 根据数据库最新 Agent 绑定配置（OpenAI 兼容供应商 + 模型 + 温度 + 角色审查提示词）、企业训练样本与精炼 Agent 记忆，动态注入单次推理载荷（无需重启 Pod）
 func (w *QCWorker) EnrichAgentPayload(ctx context.Context, agentKey string, base map[string]any, title, transcript string) map[string]any {
-	cloned := make(map[string]any, len(base)+2)
+	cloned := make(map[string]any, len(base)+3)
 	for k, v := range base {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
 		cloned[k] = v
 	}
 	if w.store == nil || w.store.Pool == nil {
@@ -1045,6 +1433,36 @@ func (w *QCWorker) EnrichAgentPayload(ctx context.Context, agentKey string, base
 	if b.EnableTraining {
 		if samples := w.store.SelectTrainingSamplesForAgent(ctx, agentKey, title, transcript, 3); len(samples) > 0 {
 			cloned["training_samples"] = samples
+		}
+	}
+
+	// 动态召回 Magpie 范式精炼记忆（受各 Agent 独立开关与三层 Scope 隔离保护）
+	if w.memory != nil {
+		var meetingID int64
+		var deptName, topicLabel string
+		if mMap, ok := base["meeting"].(map[string]any); ok {
+			switch v := mMap["meeting_id"].(type) {
+			case int64:
+				meetingID = v
+			case int:
+				meetingID = int64(v)
+			case float64:
+				meetingID = int64(v)
+			}
+			deptName, _ = mMap["dept_name"].(string)
+			topicLabel, _ = mMap["topic_label"].(string)
+		}
+		var topicID *int64
+		if tid, ok := base["_topic_id"].(*int64); ok {
+			topicID = tid
+		}
+		var queryEmb []float32
+		if emb, ok := base["_query_embedding"].([]float32); ok {
+			queryEmb = emb
+		}
+		recordEv, _ := base["_record_memory_event"].(bool)
+		if mems := w.memory.RecallForMeeting(ctx, agentKey, meetingID, deptName, topicID, topicLabel, title, transcript, queryEmb, recordEv); len(mems) > 0 {
+			cloned["memories"] = mems
 		}
 	}
 	return cloned
@@ -1541,4 +1959,243 @@ func (w *QCWorker) GetConcurrencySnapshot(ctx context.Context) map[string]any {
 		"recentTribunals": recentTribunals,
 		"pipelineConfig":  w.GetPipelineConfig(ctx),
 	}
+}
+
+// GetTribunalAuditDetail 根据 qcID 读取完整的质检全过程：主检 Agent 详情（含 6 维评分/原文引证/思考链）、
+// 三位裁判 Agent 的完整推理响应（来自 qc_ab_runs.response）、投票仲裁结论及任务执行流水。
+func (w *QCWorker) GetTribunalAuditDetail(ctx context.Context, qcID int64) (map[string]any, error) {
+	if w.store == nil || w.store.Pool == nil {
+		return nil, fmt.Errorf("数据库未就绪")
+	}
+	var (
+		meetingID                                                       int64
+		qcCode, idemKey, status, mType, mTypeReason, deptSnap, topicLbl string
+		title, roomName, meetingNo, organizer, sourceMode, summaryLine  string
+		modelName, rawLLM, updatedAt                                    string
+		plannedMins, actualMins, humanInv, humanAtt, charCount          int
+		aiTotal, latencyMs, pTokens, cTokens, doubtfulCnt               int
+		aiGrade                                                         string
+		quoteRate                                                       float64
+		scoresRaw, sugsRaw, triggersRaw, tribunalRaw                    []byte
+	)
+	err := w.store.Pool.QueryRow(ctx, `
+		SELECT q.meeting_id, COALESCE(q.qc_code,''), COALESCE(q.idempotency_key,''), COALESCE(q.status,''),
+		       COALESCE(q.meeting_type,'专题会'), COALESCE(q.meeting_type_reason,''),
+		       COALESCE(q.dept_snapshot_name,''), COALESCE(q.topic_label_snapshot,''),
+		       COALESCE(m.title,''), COALESCE(m.room_name,'线上视频会议'), COALESCE(m.meeting_no,''),
+		       COALESCE(m.organizer_name,''),
+		       GREATEST(EXTRACT(EPOCH FROM (m.planned_end_at - m.planned_start_at))::int / 60, 0),
+		       COALESCE(m.actual_duration_mins, 0), COALESCE(m.human_invited_count, 0), COALESCE(m.human_attended_count, 0),
+		       COALESCE(t.source_mode,'summary_only'), COALESCE(t.char_count, 0),
+		       COALESCE(q.ai_total, 0), COALESCE(q.ai_grade,''), COALESCE(q.doubtful_count, 0),
+		       COALESCE(q.model_name,''), COALESCE(q.prompt_tokens, 0), COALESCE(q.completion_tokens, 0),
+		       COALESCE(q.latency_ms, 0), COALESCE(q.quote_verified_rate, 0),
+		       COALESCE(q.summary_line,''), COALESCE(q.raw_llm_output,''),
+		       COALESCE(q.ai_scores, '[]'::jsonb), COALESCE(q.suggestions, '[]'::jsonb),
+		       COALESCE(q.rule_triggers, '[]'::jsonb), COALESCE(q.tribunal_result, '{}'::jsonb),
+		       to_char(q.updated_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS')
+		FROM qc_records q
+		JOIN meetings m ON m.id = q.meeting_id
+		LEFT JOIN meeting_transcripts t ON t.id = q.transcript_id
+		WHERE q.id = $1
+		LIMIT 1
+	`, qcID).Scan(
+		&meetingID, &qcCode, &idemKey, &status,
+		&mType, &mTypeReason, &deptSnap, &topicLbl,
+		&title, &roomName, &meetingNo, &organizer,
+		&plannedMins, &actualMins, &humanInv, &humanAtt,
+		&sourceMode, &charCount,
+		&aiTotal, &aiGrade, &doubtfulCnt,
+		&modelName, &pTokens, &cTokens,
+		&latencyMs, &quoteRate,
+		&summaryLine, &rawLLM,
+		&scoresRaw, &sugsRaw, &triggersRaw, &tribunalRaw,
+		&updatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("未找到质检记录 #%d", qcID)
+	}
+
+	var scoresAny, sugsAny, triggersAny any
+	_ = json.Unmarshal(scoresRaw, &scoresAny)
+	_ = json.Unmarshal(sugsRaw, &sugsAny)
+	_ = json.Unmarshal(triggersRaw, &triggersAny)
+	var tribunalObj map[string]any
+	_ = json.Unmarshal(tribunalRaw, &tribunalObj)
+
+	// 查询 qc_ab_runs 获取主检(primary)与三位裁判的完整原始响应 JSON（包含 trace_steps、reasoning_content、scores、telemetry）
+	abByGroup := map[string]map[string]any{}
+	if abRows, abErr := w.store.Pool.Query(ctx, `
+		SELECT ab_group, COALESCE(model_name,''), COALESCE(latency_ms, 0),
+		       COALESCE(status,''), COALESCE(response, 'null'::jsonb)
+		FROM qc_ab_runs
+		WHERE meeting_id = $1
+		ORDER BY (CASE WHEN idempotency_key = $2 THEN 0 ELSE 1 END) ASC, id DESC
+		LIMIT 24
+	`, meetingID, idemKey); abErr == nil && abRows != nil {
+		defer abRows.Close()
+		for abRows.Next() {
+			var grp, mName, st string
+			var lat int
+			var respRaw []byte
+			if abRows.Scan(&grp, &mName, &lat, &st, &respRaw) != nil {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(grp))
+			if _, exists := abByGroup[key]; exists {
+				continue
+			}
+			var respObj map[string]any
+			if json.Unmarshal(respRaw, &respObj) == nil && respObj != nil {
+				abByGroup[key] = respObj
+			}
+		}
+	}
+
+	// 将不同历史命名(ab_group)统一映射到 judge1 / judge2 / judge3
+	pickJudge := func(candidates ...string) map[string]any {
+		for _, c := range candidates {
+			k := strings.ToLower(strings.TrimSpace(c))
+			if k == "" {
+				continue
+			}
+			if v, ok := abByGroup[k]; ok {
+				return v
+			}
+		}
+		return nil
+	}
+	judge1Eval := pickJudge("judge1", w.cfg.AIShadowGroup, "hermes", "judge_hermes")
+	judge2Eval := pickJudge("judge2", w.cfg.AIGroupDGroup, "kimi", "judge_kimi", "group_d")
+	judge3Eval := pickJudge("judge3", w.cfg.AIGroupCGroup, "qwen", "judge_qwen", "group_c")
+
+	// 若历史记录尚未在 qc_ab_runs 存 primary 完整响应，则从 qc_records 自动还原标准 Eval 结构与执行轨迹
+	primaryEval := abByGroup["primary"]
+	if primaryEval == nil {
+		primaryEval = map[string]any{
+			"status":              "EVALUATED",
+			"meeting_type":        mType,
+			"meeting_type_reason": mTypeReason,
+			"scores":              scoresAny,
+			"suggestions":         sugsAny,
+			"summary_line":        summaryLine,
+			"deterministic_result": map[string]any{
+				"total_score":    aiTotal,
+				"grade":          aiGrade,
+				"doubtful_count": doubtfulCnt,
+				"rule_triggers":  triggersAny,
+			},
+			"telemetry": map[string]any{
+				"model_name":          modelName,
+				"prompt_tokens":       pTokens,
+				"completion_tokens":   cTokens,
+				"latency_ms":          latencyMs,
+				"quote_verified_rate": quoteRate,
+				"perspective_label":   "主检 Agent · 全面综合质检席",
+				"raw_llm_output":      rawLLM,
+			},
+			"trace_steps": []map[string]any{
+				{
+					"step":       1,
+					"title":      "纪要解析与双源段落切片",
+					"status":     "passed",
+					"elapsed_ms": 20,
+					"summary":    fmt.Sprintf("已加载会议纪要（模式 %s · 约 %d 字 · 实到 %d 人）", sourceMode, charCount, humanAtt),
+					"details":    []string{fmt.Sprintf("会议主题：%s · 发起人：%s（%s）", title, organizer, deptSnap)},
+				},
+				{
+					"step":       2,
+					"title":      "硬过滤与质量门控校验",
+					"status":     "passed",
+					"elapsed_ms": 10,
+					"summary":    fmt.Sprintf("放行进入深度评分（实际时长 %d 分钟 · 参会 %d 人）", actualMins, humanAtt),
+					"details":    []string{"通过短会/敏感词/有效字数门控检查"},
+				},
+				{
+					"step":       3,
+					"title":      "主检大模型六维推理与原文引证",
+					"status":     "passed",
+					"elapsed_ms": latencyMs,
+					"summary":    fmt.Sprintf("模型 %s 完成六维评估（Prompt %d / Completion %d tokens）", modelName, pTokens, cTokens),
+					"details":    []string{fmt.Sprintf("识别会型：%s（%s）", mType, mTypeReason)},
+				},
+				{
+					"step":       4,
+					"title":      "rapidfuzz 程序化原文引证锚定",
+					"status":     "passed",
+					"elapsed_ms": 15,
+					"summary":    fmt.Sprintf("原文引证核验通过率 %.0f%%（存疑项 %d 项）", quoteRate*100, doubtfulCnt),
+					"details":    []string{"逐条比对大模型摘录原话与飞书纪要段落，防止幻觉打分"},
+				},
+				{
+					"step":       5,
+					"title":      "确定性加权算分与规则判定",
+					"status":     "passed",
+					"elapsed_ms": 5,
+					"summary":    fmt.Sprintf("最终判定：%d / 30 分（%s）", aiTotal, aiGrade),
+					"details":    []string{summaryLine},
+				},
+			},
+		}
+	}
+
+	// 读取该场会议的任务执行流水（探测/拉取/主检/三裁判投票/飞书推送）
+	taskRuns := []map[string]any{}
+	if trRows, trErr := w.store.Pool.Query(ctx, `
+		SELECT id, task_type, stage, status, COALESCE(detail,''), COALESCE(duration_ms, 0),
+		       to_char(created_at AT TIME ZONE 'Asia/Shanghai', 'MM-DD HH24:MI:SS')
+		FROM qc_task_runs
+		WHERE meeting_id = $1
+		ORDER BY id ASC
+		LIMIT 30
+	`, meetingID); trErr == nil && trRows != nil {
+		defer trRows.Close()
+		for trRows.Next() {
+			var rid int64
+			var tType, stg, st, det, ts string
+			var dur int
+			if trRows.Scan(&rid, &tType, &stg, &st, &det, &dur, &ts) == nil {
+				taskRuns = append(taskRuns, map[string]any{
+					"id":         rid,
+					"taskType":   tType,
+					"stage":      stg,
+					"status":     st,
+					"detail":     det,
+					"durationMs": dur,
+					"time":       ts,
+				})
+			}
+		}
+	}
+
+	return map[string]any{
+		"qcId":         qcID,
+		"qcCode":       qcCode,
+		"meetingId":    meetingID,
+		"meetingNo":    meetingNo,
+		"title":        title,
+		"roomName":     roomName,
+		"organizer":    organizer,
+		"department":   deptSnap,
+		"topicLabel":   topicLbl,
+		"status":       status,
+		"meetingType":  mType,
+		"plannedMins":  plannedMins,
+		"actualMins":   actualMins,
+		"humanInvited": humanInv,
+		"humanAttended": humanAtt,
+		"sourceMode":   sourceMode,
+		"charCount":    charCount,
+		"primaryTotal": aiTotal,
+		"primaryGrade": aiGrade,
+		"updatedAt":    updatedAt,
+		"verdict":      tribunalObj,
+		"primaryEval":  primaryEval,
+		"judgesEval": map[string]any{
+			"judge1": judge1Eval,
+			"judge2": judge2Eval,
+			"judge3": judge3Eval,
+		},
+		"taskRuns": taskRuns,
+	}, nil
 }

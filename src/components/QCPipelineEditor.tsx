@@ -25,7 +25,9 @@ import {
   api,
   ModelProvider,
   PipelineConfig,
+  QCActiveJob,
   QCConcurrencySnapshot,
+  TribunalAuditDetailResp,
   TribunalVerdict,
 } from '../services/api';
 
@@ -381,22 +383,317 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
     }
   };
 
-  // 当实时演练启动时，自动切到「质检思考全过程」面板并启动 200ms 计时器显示思考秒数
+  // 实时追踪生产在途质检任务（点击「正在执行中的质检流水线」或蓝色「质检中」Worker Pod 进入）
+  const [trackedJobId, setTrackedJobId] = useState<number | null>(null);
+  const [trackedJob, setTrackedJob] = useState<QCActiveJob | null>(null);
+  // 点击「三裁判交叉投票仲裁台账」复盘历史质检全过程（主检 + 三裁判思考链 + 原文引证 + 流水）
+  const [replayedAudit, setReplayedAudit] = useState<TribunalAuditDetailResp | null>(null);
+  const [loadingAuditId, setLoadingAuditId] = useState<number | null>(null);
+  const canvasCardRef = useRef<HTMLDivElement | null>(null);
+
+  const buildLiveJobTrace = useCallback((job: QCActiveJob | null): PipelineDemoTrace | null => {
+    if (!job) return null;
+    const nodes: Partial<Record<PipelineNodeId, PipelineDemoNodeState>> = {};
+    const validIds: PipelineNodeId[] = [
+      'trigger',
+      'worker_pool',
+      'feishu_fetch',
+      'hard_gate',
+      'ai_primary',
+      'judge_hermes',
+      'judge_kimi',
+      'judge_qwen',
+      'tribunal',
+      'feishu_push',
+    ];
+    const rawNodes = job.nodes || {};
+    let hasRawNodes = false;
+    for (const id of validIds) {
+      const n = rawNodes[id];
+      if (!n) continue;
+      hasRawNodes = true;
+      const logs: string[] = [];
+      if (n.podName) logs.push(`执行节点：${n.podName}`);
+      if (n.detail) logs.push(n.detail);
+      if (n.elapsedMs && n.elapsedMs > 0) logs.push(`耗时：${(n.elapsedMs / 1000).toFixed(1)}s`);
+      nodes[id] = {
+        status: n.status || 'idle',
+        badge: n.badge,
+        startedAt: n.startedAt,
+        elapsedMs: n.elapsedMs,
+        summary: n.detail,
+        logs,
+      };
+    }
+
+    // 兼容无 nodes 细粒度字段的旧任务：根据 stage 兜底推导进度
+    if (!hasRawNodes) {
+      const startMs = job.startedAt > 0 ? job.startedAt * 1000 : Date.now();
+      nodes.trigger = { status: 'passed', badge: '已触发', summary: '散会探测队列命中' };
+      nodes.worker_pool = {
+        status: 'passed',
+        badge: '已分配',
+        summary: `执行 Pod：${job.podName}`,
+        logs: [`执行节点：${job.podName}`],
+      };
+      if (job.stage.includes('探测') || job.stage.includes('拉取') || job.stage.includes('纪要')) {
+        nodes.feishu_fetch = { status: 'running', badge: '拉取中', startedAt: startMs, summary: job.stage };
+      } else if (job.stage.includes('裁判') || job.stage.includes('仲裁')) {
+        nodes.feishu_fetch = { status: 'passed', badge: '已完成', summary: '飞书双源纪要已拉取' };
+        nodes.hard_gate = { status: 'passed', badge: '已放行', summary: '硬过滤校验通过' };
+        nodes.ai_primary = { status: 'passed', badge: '已完成', summary: '主检 Agent 评分完成' };
+        nodes.judge_hermes = { status: 'running', badge: '评审中', startedAt: startMs, summary: job.stage };
+        nodes.judge_kimi = { status: 'running', badge: '评审中', startedAt: startMs, summary: job.stage };
+        nodes.judge_qwen = { status: 'running', badge: '评审中', startedAt: startMs, summary: job.stage };
+        nodes.tribunal = { status: 'running', badge: '仲裁中', startedAt: startMs, summary: job.stage };
+      } else if (job.stage.includes('推送')) {
+        nodes.feishu_fetch = { status: 'passed', badge: '已完成', summary: '飞书双源纪要已拉取' };
+        nodes.hard_gate = { status: 'passed', badge: '已放行', summary: '硬过滤校验通过' };
+        nodes.ai_primary = { status: 'running', badge: '评分中', startedAt: startMs, summary: job.stage };
+      } else {
+        nodes.ai_primary = { status: 'running', badge: '执行中', startedAt: startMs, summary: job.stage };
+      }
+    }
+
+    let focusNode: PipelineNodeId | null = null;
+    for (const id of validIds) {
+      if (nodes[id]?.status === 'running') {
+        focusNode = id;
+        break;
+      }
+    }
+    if (!focusNode && job.currentNode && validIds.includes(job.currentNode as PipelineNodeId)) {
+      focusNode = job.currentNode as PipelineNodeId;
+    }
+
+    const anyRunning = validIds.some((id) => nodes[id]?.status === 'running');
+    return {
+      active: !job.finished || anyRunning,
+      meetingTitle: job.title,
+      focusNode,
+      nodes,
+    };
+  }, []);
+
+  const buildAuditReplayTrace = useCallback((d: TribunalAuditDetailResp | null): PipelineDemoTrace | null => {
+    if (!d) return null;
+    const runs = d.taskRuns || [];
+    const probeRuns = runs.filter((r) => r.stage === 'probe_minutes' || r.taskType === 'fast_probe');
+    const pushRuns = runs.filter((r) => r.stage === 'push_card' || r.taskType === 'feishu_push');
+    const lastProbe = probeRuns[probeRuns.length - 1];
+    const lastPush = pushRuns[pushRuns.length - 1];
+
+    const votes = d.verdict?.votes || [];
+    const findVote = (agentKey: string) =>
+      votes.find((v) => v.agent.toLowerCase() === agentKey);
+
+    const makeJudgeNode = (
+      agentKey: 'judge1' | 'judge2' | 'judge3',
+      evalObj?: Record<string, unknown> | null
+    ): PipelineDemoNodeState => {
+      const v = findVote(agentKey);
+      const tel = (evalObj?.telemetry || {}) as Record<string, unknown>;
+      const lat =
+        typeof tel.latency_ms === 'number'
+          ? tel.latency_ms
+          : v?.latencyMs || 0;
+      const badge =
+        v && v.total !== null
+          ? `${v.vote === 'APPROVE' ? '赞成' : v.vote === 'CHALLENGE' ? '质疑' : '弃权'} ${v.total}分`
+          : v?.status === 'DISABLED'
+          ? '已关闭'
+          : evalObj
+          ? '已完成'
+          : '无记录';
+      const status: PipelineDemoNodeState['status'] =
+        v?.status === 'ERROR'
+          ? 'error'
+          : v?.status === 'DISABLED'
+          ? 'idle'
+          : evalObj || v
+          ? 'passed'
+          : 'idle';
+      return {
+        status,
+        badge,
+        elapsedMs: lat,
+        summary: v?.reason || '独立多视角质检完成',
+        logs: v ? [`模型：${v.model}`, v.reason] : [],
+        evalData: evalObj || null,
+        voteInfo: v
+          ? {
+              primaryTotal: d.primaryTotal,
+              judgeTotal: v.total,
+              diff: v.diff,
+              vote: v.vote,
+              reason: v.reason,
+            }
+          : undefined,
+      };
+    };
+
+    const pTel = (d.primaryEval?.telemetry || {}) as Record<string, unknown>;
+    const pLat = typeof pTel.latency_ms === 'number' ? pTel.latency_ms : 0;
+    const verdictStatus = d.verdict?.status;
+
+    const nodes: Partial<Record<PipelineNodeId, PipelineDemoNodeState>> = {
+      trigger: {
+        status: 'passed',
+        badge: d.meetingNo || '已触发',
+        summary: `会议「${d.title}」已触发自动散会探测与质检`,
+        logs: [
+          `会议号：${d.meetingNo || '-'} · 发起人：${d.organizer}（${d.department}）`,
+          `会议室：${d.roomName} · 排期 ${d.plannedMins} 分钟 / 实际 ${d.actualMins} 分钟`,
+        ],
+      },
+      worker_pool: {
+        status: 'passed',
+        badge: `${d.humanAttended}/${d.humanInvited || d.humanAttended}人`,
+        summary: `静默热备调度池完成槽位分配与落库（单号 ${d.qcCode}）`,
+        logs: runs.slice(0, 8).map((r) => `[${r.time}] ${r.stage} · ${r.status}：${r.detail}`),
+      },
+      feishu_fetch: {
+        status: 'passed',
+        badge: d.sourceMode || 'summary_only',
+        elapsedMs: lastProbe?.durationMs || 0,
+        summary: `已拉取飞书纪要（模式 ${d.sourceMode} · 约 ${d.charCount} 字 · 实到 ${d.humanAttended} 人）`,
+        logs: probeRuns.map((r) => `[${r.time}] ${r.status} (${(r.durationMs / 1000).toFixed(1)}s)：${r.detail}`),
+      },
+      hard_gate: {
+        status: 'passed',
+        badge: '已放行',
+        summary: `通过短会/敏感词/有效字数门控校验（时长 ${d.actualMins} 分钟 · ${d.charCount} 字）`,
+        logs: [`关联事项：${d.topicLabel || '无'}`, `识别会型：${d.meetingType}`],
+      },
+      ai_primary: {
+        status: 'passed',
+        badge: `${d.primaryGrade} ${d.primaryTotal}/30`,
+        elapsedMs: pLat,
+        summary: `主检 Agent 完成评分：${d.primaryTotal}/30（${d.primaryGrade}）`,
+        evalData: d.primaryEval || null,
+      },
+      judge_hermes: makeJudgeNode('judge1', d.judgesEval?.judge1),
+      judge_kimi: makeJudgeNode('judge2', d.judgesEval?.judge2),
+      judge_qwen: makeJudgeNode('judge3', d.judgesEval?.judge3),
+      tribunal: {
+        status: verdictStatus === 'CONSENSUS_DISPUTED' ? 'blocked' : 'passed',
+        badge: d.verdict
+          ? `赞成 ${d.verdict.approveVotes}/3`
+          : '已完成',
+        summary: d.verdict?.verdictLabel || '三裁判交叉投票仲裁完成',
+        logs: votes.map(
+          (v) =>
+            `${v.label || v.agent.toUpperCase()}（${v.model}）：${v.vote} · ${v.reason}`
+        ),
+      },
+      feishu_push: {
+        status: lastPush?.status === 'failed' ? 'error' : 'passed',
+        badge: lastPush ? (lastPush.stage === 'shadow_skip' ? '影子跳过' : '已推送') : '已落库',
+        summary: lastPush?.detail || '质检结果已落库归档',
+        logs: pushRuns.map((r) => `[${r.time}] ${r.status}：${r.detail}`),
+      },
+    };
+
+    return {
+      active: false,
+      meetingTitle: d.title,
+      focusNode: 'ai_primary',
+      nodes,
+    };
+  }, []);
+
+  const liveJobTrace = useMemo(() => buildLiveJobTrace(trackedJob), [trackedJob, buildLiveJobTrace]);
+  const auditReplayTrace = useMemo(() => buildAuditReplayTrace(replayedAudit), [replayedAudit, buildAuditReplayTrace]);
+  const effectiveTrace: PipelineDemoTrace | null = liveJobTrace || auditReplayTrace || demoTrace;
+
+  const startTrackingJob = useCallback((job: QCActiveJob) => {
+    setReplayedAudit(null);
+    setTrackedJobId(job.meetingId);
+    setTrackedJob(job);
+    setInspectorMode('thinking');
+    setShowRawJson(false);
+    const trace = buildLiveJobTrace(job);
+    if (trace?.focusNode) {
+      setSelectedId(trace.focusNode);
+    }
+    canvasCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    void api
+      .getQCJobTrace(job.meetingId)
+      .then((res) => {
+        if (res.found && res.job) {
+          setTrackedJob(res.job);
+        }
+      })
+      .catch(() => {});
+  }, [buildLiveJobTrace]);
+
+  const openTribunalAuditReplay = useCallback(async (qcId: number) => {
+    setLoadingAuditId(qcId);
+    try {
+      const detail = await api.getTribunalAuditDetail(qcId);
+      setTrackedJobId(null);
+      setTrackedJob(null);
+      setReplayedAudit(detail);
+      setSelectedId('ai_primary');
+      setInspectorMode('thinking');
+      setShowRawJson(false);
+      canvasCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (e) {
+      onToast(`加载质检过程失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLoadingAuditId(null);
+    }
+  }, [onToast]);
+
+  // 当用户手动启动演练控制台时，退出生产任务追踪与台账复盘避免画布状态冲突
   useEffect(() => {
-    if (!demoTrace?.active) return;
+    if (demoTrace?.active && (trackedJobId !== null || replayedAudit !== null)) {
+      setTrackedJobId(null);
+      setTrackedJob(null);
+      setReplayedAudit(null);
+    }
+  }, [demoTrace?.active, trackedJobId, replayedAudit]);
+
+  // 2s 高频轮询被追踪的生产质检任务轨迹，实时更新画布进度
+  useEffect(() => {
+    if (trackedJobId === null) return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await api.getQCJobTrace(trackedJobId);
+        if (!alive) return;
+        if (res.found && res.job) {
+          setTrackedJob(res.job);
+        }
+      } catch {
+        // ignore transient errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [trackedJobId]);
+
+  // 当实时演练或生产任务追踪启动时，自动切到「质检思考全过程」面板并启动 200ms 计时器显示思考秒数
+  useEffect(() => {
+    if (!effectiveTrace?.active) return;
     setInspectorMode('thinking');
     const t = window.setInterval(() => setNowTick(Date.now()), 200);
     return () => window.clearInterval(t);
-  }, [demoTrace?.active]);
+  }, [effectiveTrace?.active]);
 
-  // 演练开始或关键节点触发时自动聚焦对应节点（仍允许用户随时自由点击任意 Pod）
+  // 演练开始或追踪任务推进到新节点时自动聚焦对应节点（仍允许用户随时自由点击任意 Pod）
   useEffect(() => {
-    if (demoTrace?.focusNode) {
-      setSelectedId(demoTrace.focusNode);
+    if (effectiveTrace?.focusNode) {
+      setSelectedId(effectiveTrace.focusNode);
       setInspectorMode('thinking');
       setShowRawJson(false);
     }
-  }, [demoTrace?.focusNode]);
+  }, [effectiveTrace?.focusNode]);
 
   // 真实三裁判投票实测状态
   const [testingTribunal, setTestingTribunal] = useState(false);
@@ -694,7 +991,7 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
       dragStateRef.current = null;
     }
     setSelectedId(id);
-    if (demoTrace?.nodes?.[id] && demoTrace.nodes[id]?.status !== 'idle') {
+    if (effectiveTrace?.nodes?.[id] && effectiveTrace.nodes[id]?.status !== 'idle') {
       setInspectorMode('thinking');
     }
   };
@@ -704,8 +1001,8 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
   const usedOnlineSlots = simRunning ? simStats.active : (concData?.summary.usedSlots || 0);
 
   const renderThinkingPanel = () => {
-    const nodeTrace = demoTrace?.nodes?.[selectedId];
-    const hasAnyDemo = Boolean(demoTrace && Object.keys(demoTrace.nodes || {}).length > 0);
+    const nodeTrace = effectiveTrace?.nodes?.[selectedId];
+    const hasAnyDemo = Boolean(effectiveTrace && Object.keys(effectiveTrace.nodes || {}).length > 0);
     const tStatus = nodeTrace?.status || 'idle';
     const isAiNode =
       selectedId === 'ai_primary' ||
@@ -732,7 +1029,7 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
         }}
       >
         {quickPodLinks.map((item) => {
-          const st = demoTrace?.nodes?.[item.id]?.status || 'idle';
+          const st = effectiveTrace?.nodes?.[item.id]?.status || 'idle';
           const isCur = selectedId === item.id;
           return (
             <button
@@ -862,7 +1159,7 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
               </span>
             </div>
             <div style={{ fontSize: 11.5, color: '#4338ca' }}>
-              {nodeTrace.summary || `${NODE_META[selectedId].title} 正在分析「${demoTrace?.meetingTitle || '当前会议'}」`}
+              {nodeTrace.summary || `${NODE_META[selectedId].title} 正在分析「${effectiveTrace?.meetingTitle || '当前会议'}」`}
             </div>
           </div>
 
@@ -1219,7 +1516,7 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {judgeIds.map((jid) => {
-              const jt = demoTrace?.nodes?.[jid];
+              const jt = effectiveTrace?.nodes?.[jid];
               const vi = jt?.voteInfo;
               return (
                 <div
@@ -1450,7 +1747,127 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
       {/* 主工作区：左侧可拖拽 S 型流水线画布 + 右侧思考过程 / 节点参数面板 */}
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 395px', gap: 14, alignItems: 'start' }}>
         {/* 画布卡片 */}
-        <div className="card" style={{ overflow: 'hidden' }}>
+        <div ref={canvasCardRef} className="card" style={{ overflow: 'hidden' }}>
+          {trackedJob && (
+            <div
+              style={{
+                padding: '9px 14px',
+                background: trackedJob.finished
+                  ? trackedJob.finalStatus === 'blocked' || trackedJob.finalStatus === 'error'
+                    ? '#fef2f2'
+                    : '#ecfdf5'
+                  : '#eff6ff',
+                borderBottom: `1px solid ${
+                  trackedJob.finished
+                    ? trackedJob.finalStatus === 'blocked' || trackedJob.finalStatus === 'error'
+                      ? '#fecaca'
+                      : '#a7f3d0'
+                    : '#bfdbfe'
+                }`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                <span
+                  className={!trackedJob.finished ? 'ai-pulse-dot' : undefined}
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    background: trackedJob.finished
+                      ? trackedJob.finalStatus === 'blocked' || trackedJob.finalStatus === 'error'
+                        ? '#ef4444'
+                        : '#10b981'
+                      : '#2563eb',
+                    flexShrink: 0,
+                  }}
+                />
+                <strong style={{ color: 'var(--text-1)' }}>
+                  {trackedJob.finished ? '生产流水线追踪（已收官）' : '实时追踪生产流水线（2s 刷新）'}：
+                </strong>
+                <span style={{ fontWeight: 600, color: 'var(--primary)' }}>{trackedJob.title}</span>
+                {trackedJob.roomName && <span style={{ color: 'var(--text-3)' }}>· {trackedJob.roomName}</span>}
+                <span className={`tag ${trackedJob.finished ? (trackedJob.finalStatus === 'passed' ? 'tag-green' : 'tag-red') : 'tag-blue'}`}>
+                  {trackedJob.stage}
+                </span>
+                <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--text-3)' }}>
+                  Pod: {trackedJob.podName.replace('meeting-elf-worker-', 'worker-')}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 24, fontSize: 11 }}
+                onClick={() => {
+                  setTrackedJobId(null);
+                  setTrackedJob(null);
+                }}
+              >
+                退出追踪
+              </button>
+            </div>
+          )}
+          {!trackedJob && replayedAudit && (
+            <div
+              style={{
+                padding: '9px 14px',
+                background: '#f5f3ff',
+                borderBottom: '1px solid #ddd6fe',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    background: '#7c3aed',
+                    flexShrink: 0,
+                  }}
+                />
+                <strong style={{ color: '#4c1d95' }}>台账质检全过程复盘：</strong>
+                <span style={{ fontWeight: 600, color: 'var(--text-1)' }}>{replayedAudit.title}</span>
+                <span className="tag tag-blue">
+                  主检 {replayedAudit.primaryTotal}/30 · {replayedAudit.primaryGrade}
+                </span>
+                {replayedAudit.verdict?.verdictLabel && (
+                  <span
+                    className={`tag ${
+                      replayedAudit.verdict.status === 'CONSENSUS_APPROVED'
+                        ? 'tag-green'
+                        : replayedAudit.verdict.status === 'CONSENSUS_DISPUTED'
+                        ? 'tag-red'
+                        : 'tag-orange'
+                    }`}
+                  >
+                    {replayedAudit.verdict.verdictLabel}
+                  </span>
+                )}
+                <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                  点击画布任意 Agent 节点可在右侧透视思考链、6 维打分与原文引证
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 24, fontSize: 11 }}
+                onClick={() => setReplayedAudit(null)}
+              >
+                退出复盘
+              </button>
+            </div>
+          )}
           <div
             style={{
               padding: '10px 14px',
@@ -1533,9 +1950,9 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
                   const p1 = getPortCoord(edge.from, edge.fromPort, cfg.nodePositions);
                   const p2 = getPortCoord(edge.to, edge.toPort, cfg.nodePositions);
                   const d = buildEdgePath(p1, p2, edge.fromPort, edge.toPort);
-                  const fromState = demoTrace?.nodes?.[edge.from]?.status;
-                  const toState = demoTrace?.nodes?.[edge.to]?.status;
-                  const hasDemo = Boolean(demoTrace && Object.keys(demoTrace.nodes || {}).length > 0);
+                  const fromState = effectiveTrace?.nodes?.[edge.from]?.status;
+                  const toState = effectiveTrace?.nodes?.[edge.to]?.status;
+                  const hasDemo = Boolean(effectiveTrace && Object.keys(effectiveTrace.nodes || {}).length > 0);
                   const demoFlowing =
                     (fromState === 'passed' && toState === 'running') ||
                     (fromState === 'running' && toState === 'idle' && edge.lane === 'primary');
@@ -1612,7 +2029,7 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
                 const pos = cfg.nodePositions[id] || DEFAULT_CFG.nodePositions[id];
                 const selected = selectedId === id;
                 const enabled = isNodeEnabled(id);
-                const nodeTrace = demoTrace?.nodes?.[id];
+                const nodeTrace = effectiveTrace?.nodes?.[id];
                 const tStatus = nodeTrace?.status || 'idle';
                 const runningSec =
                   tStatus === 'running' && nodeTrace?.startedAt
@@ -1875,14 +2292,23 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
               ).map((p) => {
                 const pct = p.maxSlots > 0 ? Math.min(100, Math.round((p.busySlots / p.maxSlots) * 100)) : 0;
                 const isBusy = p.busySlots > 0;
+                const podJob =
+                  !simRunning && isBusy
+                    ? (concData?.activeJobs || []).find((aj) => aj.podName === p.podName) || null
+                    : null;
                 return (
                   <div
                     key={p.podName}
+                    onClick={() => {
+                      if (podJob) startTrackingJob(podJob);
+                    }}
+                    title={podJob ? `点击实时追踪「${podJob.title}」在流水线中的执行进度` : p.podName}
                     style={{
-                      background: '#fff',
+                      background: podJob && trackedJobId === podJob.meetingId ? '#eff6ff' : '#fff',
                       border: `1px solid ${isBusy ? 'var(--primary)' : 'var(--border)'}`,
                       borderRadius: 8,
                       padding: '8px 10px',
+                      cursor: podJob ? 'pointer' : 'default',
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
@@ -2805,10 +3231,10 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
 
       {/* 历史三裁判投票仲裁记录表 */}
       <div className="card card-pad">
-        <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <span>三裁判交叉投票仲裁台账（最新 10 场）</span>
           <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
-            裁判 Agent 1/2/3（执行严审 / 效率事实 / 客观平衡）并行对照主检 Agent 投票
+            点击任意场次即可在上方画布与右侧面板完整透视「主检 + 三裁判」质检全过程
           </span>
         </div>
         <div className="table-wrap">
@@ -2821,59 +3247,80 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
                 <th>中位数校准参考</th>
                 <th>投票仲裁结论</th>
                 <th>仲裁时间</th>
+                <th style={{ width: 96, textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {!concData?.recentTribunals || concData.recentTribunals.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-3)', padding: 20 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-3)', padding: 20 }}>
                     暂无三裁判投票记录；点击上方「真实三裁判投票实测」可立即对最新一场真实会议发起并行投票
                   </td>
                 </tr>
               ) : (
-                concData.recentTribunals.map((row) => (
-                  <tr key={row.qcId}>
-                    <td style={{ fontWeight: 600 }}>{row.title}</td>
-                    <td>
-                      <span className="tag tag-blue">
-                        {row.primaryTotal}/30 · {row.primaryGrade}
-                      </span>
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                        {(row.verdict?.votes || []).map((v) => (
-                          <span
-                            key={v.agent}
-                            className={`tag ${
-                              v.vote === 'APPROVE' ? 'tag-green' : v.vote === 'CHALLENGE' ? 'tag-red' : 'tag-gray'
-                            }`}
-                            style={{ fontSize: 11 }}
-                            title={v.reason}
-                          >
-                            {v.agent.toUpperCase()} {v.total !== null ? `${v.total}分` : '弃权'}
-                          </span>
-                        ))}
-                      </div>
-                    </td>
-                    <td style={{ fontSize: 12 }}>
-                      {row.verdict?.medianTotal ?? row.primaryTotal}/30（{row.verdict?.medianGrade || row.primaryGrade}）
-                    </td>
-                    <td>
-                      <span
-                        className={`tag ${
-                          row.verdict?.status === 'CONSENSUS_APPROVED'
-                            ? 'tag-green'
-                            : row.verdict?.status === 'CONSENSUS_DISPUTED'
-                            ? 'tag-red'
-                            : 'tag-orange'
-                        }`}
-                      >
-                        {row.verdict?.verdictLabel || '已完成'}
-                      </span>
-                    </td>
-                    <td style={{ fontSize: 12, color: 'var(--text-3)' }}>{row.verdict?.decidedAt || row.updatedAt}</td>
-                  </tr>
-                ))
+                concData.recentTribunals.map((row) => {
+                  const isReplaying = replayedAudit?.qcId === row.qcId;
+                  const isLoadingRow = loadingAuditId === row.qcId;
+                  return (
+                    <tr
+                      key={row.qcId}
+                      onClick={() => void openTribunalAuditReplay(row.qcId)}
+                      style={{
+                        cursor: 'pointer',
+                        background: isReplaying ? '#f5f3ff' : undefined,
+                      }}
+                      title="点击查看本场会议的主检与三裁判完整质检思考过程"
+                    >
+                      <td style={{ fontWeight: 600, color: 'var(--primary)' }}>{row.title}</td>
+                      <td>
+                        <span className="tag tag-blue">
+                          {row.primaryTotal}/30 · {row.primaryGrade}
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {(row.verdict?.votes || []).map((v) => (
+                            <span
+                              key={v.agent}
+                              className={`tag ${
+                                v.vote === 'APPROVE' ? 'tag-green' : v.vote === 'CHALLENGE' ? 'tag-red' : 'tag-gray'
+                              }`}
+                              style={{ fontSize: 11 }}
+                              title={v.reason}
+                            >
+                              {v.agent.toUpperCase()} {v.total !== null ? `${v.total}分` : '弃权'}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {row.verdict?.medianTotal ?? row.primaryTotal}/30（{row.verdict?.medianGrade || row.primaryGrade}）
+                      </td>
+                      <td>
+                        <span
+                          className={`tag ${
+                            row.verdict?.status === 'CONSENSUS_APPROVED'
+                              ? 'tag-green'
+                              : row.verdict?.status === 'CONSENSUS_DISPUTED'
+                              ? 'tag-red'
+                              : 'tag-orange'
+                          }`}
+                        >
+                          {row.verdict?.verdictLabel || '已完成'}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 12, color: 'var(--text-3)' }}>{row.verdict?.decidedAt || row.updatedAt}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <span
+                          className={`tag ${isReplaying ? 'tag-blue' : 'tag-gray'}`}
+                          style={{ fontSize: 11 }}
+                        >
+                          {isLoadingRow ? '加载中…' : isReplaying ? '复盘中' : '看质检过程 →'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -2883,8 +3330,15 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
       {/* 在途流水线 + 待探测队列 + 最新执行流水 */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 14 }}>
         <div className="card card-pad">
-          <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10 }}>
-            正在执行中的质检流水线（{concData?.activeJobs.length ?? 0}）
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>
+              正在执行中的质检流水线（{concData?.activeJobs.length ?? 0}）
+            </div>
+            {(concData?.activeJobs.length ?? 0) > 0 && (
+              <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                点击任意任务可在上方画布实时查看执行进度
+              </span>
+            )}
           </div>
           {!concData || concData.activeJobs.length === 0 ? (
             <div style={{ padding: 18, textAlign: 'center', color: 'var(--text-3)', fontSize: 12.5 }}>
@@ -2897,19 +3351,45 @@ export const QCPipelineEditor: React.FC<QCPipelineEditorProps> = ({
                   <th>会议 / 会议室</th>
                   <th>阶段</th>
                   <th>执行 Pod</th>
+                  <th style={{ width: 88, textAlign: 'right' }}>进度</th>
                 </tr>
               </thead>
               <tbody>
-                {concData.activeJobs.map((j) => (
-                  <tr key={j.meetingId}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{j.title}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{j.roomName}</div>
-                    </td>
-                    <td><span className="tag tag-blue">{j.stage}</span></td>
-                    <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{j.podName.slice(-14)}</td>
-                  </tr>
-                ))}
+                {concData.activeJobs.map((j) => {
+                  const isTracking = trackedJobId === j.meetingId;
+                  const elapsedSec = Math.max(0, Math.floor(Date.now() / 1000) - (j.startedAt || 0));
+                  return (
+                    <tr
+                      key={j.meetingId}
+                      onClick={() => startTrackingJob(j)}
+                      style={{
+                        cursor: 'pointer',
+                        background: isTracking ? '#eff6ff' : undefined,
+                      }}
+                      title="点击在上方 S 型画布实时追踪该任务跑到哪个节点"
+                    >
+                      <td>
+                        <div style={{ fontWeight: 600, color: 'var(--primary)' }}>{j.title}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                          {j.roomName}
+                          {j.startedAt > 0 ? ` · 已运行 ${elapsedSec}s` : ''}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="tag tag-blue">{j.stage}</span>
+                      </td>
+                      <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{j.podName.slice(-14)}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <span
+                          className={`tag ${isTracking ? 'tag-green' : 'tag-gray'}`}
+                          style={{ fontSize: 11 }}
+                        >
+                          {isTracking ? '追踪中' : '查看进度 →'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

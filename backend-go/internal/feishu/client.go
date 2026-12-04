@@ -3,6 +3,7 @@ package feishu
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -39,6 +40,28 @@ type Client struct {
 	dirExp   time.Time
 	dirBlds  []Building
 	dirRooms map[string]RoomInfo
+
+	orgMapMu        sync.RWMutex
+	orgMapExp       time.Time
+	orgUserDept     map[string]string
+	orgUserTopDept  map[string]string
+	orgUserDeptPath map[string]string
+	orgUserName     map[string]string
+	orgUserNick     map[string]string
+	orgUserAvatar   map[string]string
+	orgTopDepts     []string
+	orgDeptCatalog  []orgDeptEntry
+
+	jsapiMu     sync.Mutex
+	jsapiTicket string
+	jsapiExp    time.Time
+}
+
+type JSAPIConfig struct {
+	AppID     string `json:"appId"`
+	Timestamp int64  `json:"timestamp"`
+	NonceStr  string `json:"nonceStr"`
+	Signature string `json:"signature"`
 }
 
 type Building struct {
@@ -47,15 +70,19 @@ type Building struct {
 }
 
 type BusySlot struct {
-	Start        int64  `json:"start"`
-	End          int64  `json:"end"`
-	UID          string `json:"uid,omitempty"`
-	OriginalTime int64  `json:"originalTime,omitempty"`
-	Title        string `json:"title,omitempty"`
-	Organizer    string `json:"organizer,omitempty"`
-	OrganizerID  string `json:"organizerId,omitempty"`
-	MeetingNo    string `json:"meetingNo,omitempty"`
-	MeetingURL   string `json:"meetingUrl,omitempty"`
+	Start           int64  `json:"start"`
+	End             int64  `json:"end"`
+	UID             string `json:"uid,omitempty"`
+	OriginalTime    int64  `json:"originalTime,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Organizer       string `json:"organizer,omitempty"`
+	OrganizerID     string `json:"organizerId,omitempty"`
+	OrganizerAvatar string `json:"organizerAvatar,omitempty"`
+	OrganizerNick   string `json:"organizerNick,omitempty"`
+	Department      string `json:"department,omitempty"`
+	MeetingNo       string `json:"meetingNo,omitempty"`
+	MeetingURL      string `json:"meetingUrl,omitempty"`
+	IsMine          bool   `json:"isMine,omitempty"`
 }
 
 type RoomInfo struct {
@@ -74,7 +101,31 @@ type RoomInfo struct {
 type Contact struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
+	Nickname   string `json:"nickname,omitempty"`
+	Avatar     string `json:"avatar,omitempty"`
 	Department string `json:"department,omitempty"`
+}
+
+type DeptSearchHit struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Path        string    `json:"path"`
+	MemberCount int       `json:"memberCount"`
+	Members     []Contact `json:"members,omitempty"`
+}
+
+type UserBusyStatus struct {
+	Busy          bool       `json:"busy"`
+	ConflictRange string     `json:"conflictRange,omitempty"`
+	Slots         [][2]int64 `json:"slots,omitempty"`
+}
+
+type orgDeptEntry struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Path        string   `json:"path"`
+	MemberCount int      `json:"memberCount"`
+	MemberIDs   []string `json:"memberIds,omitempty"`
 }
 
 type BookingRequest struct {
@@ -85,6 +136,7 @@ type BookingRequest struct {
 	IsAllDay            bool
 	Recurrence          string // "", "FREQ=DAILY", "FREQ=WEEKLY", "FREQ=WEEKLY;INTERVAL=2", "FREQ=MONTHLY"
 	AttendeeIDs         []string
+	AttendeeChatIDs     []string
 	AttendeeAbility     string // none | can_see_others | can_invite_others | can_modify_event
 	AllowAttendeesStart bool
 	RoomID              string
@@ -593,18 +645,23 @@ type roomDirectoryCache struct {
 
 const (
 	redisDirKeyV2      = "meeting_elf:cache:room_directory_v2"
-	redisRoomBusyPfxV3 = "meeting_elf:cache:room_busy_v3:"
+	redisRoomBusyPfxV4 = "meeting_elf:cache:room_busy_v4:"
 	redisCalEventsV2   = "meeting_elf:cache:recent_cal_events_v2"
-	redisOrgTreePfxV1  = "meeting_elf:cache:org_tree_v1:"
+	redisOrgTreePfxV1  = "meeting_elf:cache:org_tree_v2:"
+	redisOrgUserMapV3  = "meeting_elf:cache:org_user_dept_map_v3"
 
-	roomDirSoftTTL   = 5 * time.Minute
-	roomDirHardTTL   = 60 * time.Minute
-	roomBusySoftTTL  = 30 * time.Second
-	roomBusyHardTTL  = 15 * time.Minute
-	calEventsSoftTTL = 45 * time.Second
-	calEventsHardTTL = 30 * time.Minute
-	orgTreeSoftTTL   = 10 * time.Minute
-	orgTreeHardTTL   = 60 * time.Minute
+	roomDirSoftTTL     = 5 * time.Minute
+	roomDirHardTTL     = 60 * time.Minute
+	roomBusySoftTTL    = 30 * time.Second
+	roomBusyHardTTL    = 15 * time.Minute
+	roomBusyPastSoft   = 30 * time.Minute
+	roomBusyPastHard   = 24 * time.Hour
+	calEventsSoftTTL   = 45 * time.Second
+	calEventsHardTTL   = 30 * time.Minute
+	orgTreeSoftTTL     = 10 * time.Minute
+	orgTreeHardTTL     = 60 * time.Minute
+	orgUserMapSoftTTL  = 30 * time.Minute
+	orgUserMapHardTTL  = 6 * time.Hour
 )
 
 func (c *Client) RoomDirectory(ctx context.Context) ([]Building, map[string]RoomInfo, error) {
@@ -736,15 +793,23 @@ func (c *Client) RefreshRoomDirectory(ctx context.Context) ([]Building, map[stri
 	return buildings, rooms, nil
 }
 
-// GetDayBusyDetailsCached 带 SWR（软 30s / 硬 15m）Redis 缓存的当日忙闲详情（含真实会议主题、发起人、9 位会议号）：
-// 软过期后立即返回缓存数据并触发后台单飞刷新，确保请求侧 0 等待；仅 force=true 时同步强刷飞书。
+// GetDayBusyDetailsCached 带 SWR Redis 缓存的当日忙闲详情（含真实会议主题、发起人、归属部门、9 位会议号）：
+// - 今日/未来日期：软 30s / 硬 15m
+// - 历史日期（< 今天）：软 30m / 硬 24h，避免翻看历史日期重复慢查飞书
 func (c *Client) GetDayBusyDetailsCached(ctx context.Context, dateStr string, roomIDs []string, startUnix, endUnix int64, force bool) (map[string][]BusySlot, error) {
-	cacheKey := redisRoomBusyPfxV3 + dateStr
+	cacheKey := redisRoomBusyPfxV4 + dateStr
+	todayStr := time.Now().In(shanghaiLoc).Format("2006-01-02")
+	softTTL := roomBusySoftTTL
+	hardTTL := roomBusyHardTTL
+	if dateStr < todayStr {
+		softTTL = roomBusyPastSoft
+		hardTTL = roomBusyPastHard
+	}
 	if !force && c.rdb != nil {
 		if raw, err := c.rdb.Get(ctx, cacheKey).Bytes(); err == nil && len(raw) > 0 {
 			var env swrEnvelope[map[string][]BusySlot]
 			if json.Unmarshal(raw, &env) == nil && env.Data != nil {
-				if time.Since(time.Unix(env.FetchedAt, 0)) > roomBusySoftTTL {
+				if time.Since(time.Unix(env.FetchedAt, 0)) > softTTL {
 					idsCopy := append([]string(nil), roomIDs...)
 					go func() {
 						bgCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -768,7 +833,7 @@ func (c *Client) GetDayBusyDetailsCached(ctx context.Context, dateStr string, ro
 			Data:      busy,
 		}
 		if b, err := json.Marshal(env); err == nil {
-			_ = c.rdb.Set(ctx, cacheKey, b, roomBusyHardTTL).Err()
+			_ = c.rdb.Set(ctx, cacheKey, b, hardTTL).Err()
 		}
 	}
 	return busy, nil
@@ -855,18 +920,52 @@ func (c *Client) StartRoomCacheWarmer(ctx context.Context) {
 		_, _ = c.RefreshRecentCalendarEvents(ctx)
 	}
 
+	warmOrgMap := func(force bool) {
+		if !c.cfg.FeishuReady() {
+			return
+		}
+		if force && c.tryAcquireRefreshLock(ctx, "meeting_elf:lock:warmer_org_map", 25*time.Minute) {
+			_, _, _ = c.RefreshOrgUserDeptMap(ctx)
+			return
+		}
+		_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+	}
+
+	warmRecentPast := func() {
+		if !c.tryAcquireRefreshLock(ctx, "meeting_elf:lock:warmer_past_busy", 10*time.Minute) {
+			return
+		}
+		activeIDs, ok := warmDir(false)
+		if !ok {
+			return
+		}
+		now := time.Now().In(shanghaiLoc)
+		for _, offset := range []int{-1, -2, -3} {
+			d := now.AddDate(0, 0, offset)
+			dateStr := d.Format("2006-01-02")
+			dayStart := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, shanghaiLoc)
+			_, _ = c.GetDayBusyDetailsCached(ctx, dateStr, activeIDs, dayStart.Unix(), dayStart.Add(24*time.Hour).Unix(), false)
+		}
+	}
+
 	go func() {
-		// 启动立即全量预热一轮（目录 + 3天忙闲详情 + 近期日历）
+		// 启动立即全量预热一轮（全员部门索引 + 目录 + 近3天忙闲 + 过去3天历史忙闲 + 近期日历）
+		warmOrgMap(false)
 		warmDir(true)
 		warmBusy()
 		warmCal()
+		go warmRecentPast()
 
 		busyTicker := time.NewTicker(25 * time.Second)
 		calTicker := time.NewTicker(45 * time.Second)
 		dirTicker := time.NewTicker(5 * time.Minute)
+		pastTicker := time.NewTicker(15 * time.Minute)
+		orgMapTicker := time.NewTicker(30 * time.Minute)
 		defer busyTicker.Stop()
 		defer calTicker.Stop()
 		defer dirTicker.Stop()
+		defer pastTicker.Stop()
+		defer orgMapTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -877,6 +976,10 @@ func (c *Client) StartRoomCacheWarmer(ctx context.Context) {
 				warmCal()
 			case <-dirTicker.C:
 				warmDir(true)
+			case <-pastTicker.C:
+				warmRecentPast()
+			case <-orgMapTicker.C:
+				warmOrgMap(true)
 			}
 		}
 	}()
@@ -1051,7 +1154,373 @@ func (c *Client) RoomBusyDetailsBatch(ctx context.Context, roomIDs []string, sta
 		}
 	}
 
+	// 通过全公司组织架构缓存表批量补全发起人真实归属部门（以及缺失的发起人姓名）
+	deptByOID, nameByOID, _ := c.GetOrgUserDeptMapCached(ctx)
+	if len(deptByOID) > 0 || len(nameByOID) > 0 {
+		// 构建唯一姓名 -> 部门反向索引（仅用于极少数无 open_id 的日程兜底）
+		nameCount := make(map[string]int, len(nameByOID))
+		deptByUniqueName := make(map[string]string, len(nameByOID))
+		for oid, uname := range nameByOID {
+			if uname == "" {
+				continue
+			}
+			nameCount[uname]++
+			if d := deptByOID[oid]; d != "" {
+				deptByUniqueName[uname] = d
+			}
+		}
+		for rid, slots := range result {
+			for idx := range slots {
+				oid := slots[idx].OrganizerID
+				if oid != "" {
+					if d := deptByOID[oid]; d != "" {
+						slots[idx].Department = d
+					}
+					if slots[idx].Organizer == "" {
+						if nm := nameByOID[oid]; nm != "" {
+							slots[idx].Organizer = nm
+						}
+					}
+				} else if slots[idx].Organizer != "" && nameCount[slots[idx].Organizer] == 1 {
+					if d := deptByUniqueName[slots[idx].Organizer]; d != "" {
+						slots[idx].Department = d
+					}
+				}
+			}
+			result[rid] = slots
+		}
+	}
+
 	return result, nil
+}
+
+type orgUserDeptCache struct {
+	UserDept     map[string]string `json:"userDept"`
+	UserTopDept  map[string]string `json:"userTopDept,omitempty"`
+	UserDeptPath map[string]string `json:"userDeptPath,omitempty"`
+	UserName     map[string]string `json:"userName"`
+	UserNick     map[string]string `json:"userNick,omitempty"`
+	UserAvatar   map[string]string `json:"userAvatar,omitempty"`
+	TopDepts     []string          `json:"topDepts,omitempty"`
+	DeptCatalog  []orgDeptEntry    `json:"deptCatalog,omitempty"`
+}
+
+// GetUserProfile 返回指定员工的头像、昵称与部门路径（走内存/Redis 缓存）
+func (c *Client) GetUserProfile(ctx context.Context, openID string) Contact {
+	oid := strings.TrimSpace(openID)
+	if oid == "" {
+		return Contact{}
+	}
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+	c.orgMapMu.RLock()
+	defer c.orgMapMu.RUnlock()
+	return Contact{
+		ID:         oid,
+		Name:       c.orgUserName[oid],
+		Nickname:   c.orgUserNick[oid],
+		Avatar:     c.orgUserAvatar[oid],
+		Department: c.orgUserDeptPath[oid],
+	}
+}
+
+// GetUserTopDepartment 返回指定员工所属飞书一级部门，以及全公司飞书一级部门列表（均走内存/Redis SWR 缓存）
+func (c *Client) GetUserTopDepartment(ctx context.Context, openID string) (string, []string) {
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+	c.orgMapMu.RLock()
+	topDept := c.orgUserTopDept[strings.TrimSpace(openID)]
+	topDepts := append([]string(nil), c.orgTopDepts...)
+	c.orgMapMu.RUnlock()
+	if len(topDepts) == 0 && c.cfg.FeishuReady() {
+		if children, _, err := c.OrgChildren(ctx, "0"); err == nil && len(children) > 0 {
+			for _, d := range children {
+				if strings.TrimSpace(d.Name) != "" {
+					topDepts = append(topDepts, strings.TrimSpace(d.Name))
+				}
+			}
+		}
+	}
+	return topDept, topDepts
+}
+
+// GetOrgUserDeptMapCached 获取全公司 open_id -> 归属部门 & 姓名 映射（进程内存 + Redis SWR 软 30m / 硬 6h）
+func (c *Client) GetOrgUserDeptMapCached(ctx context.Context) (map[string]string, map[string]string, error) {
+	c.orgMapMu.RLock()
+	if time.Now().Before(c.orgMapExp) && len(c.orgUserDept) > 0 {
+		d, n := c.orgUserDept, c.orgUserName
+		c.orgMapMu.RUnlock()
+		return d, n, nil
+	}
+	c.orgMapMu.RUnlock()
+
+	if c.rdb != nil {
+		if raw, err := c.rdb.Get(ctx, redisOrgUserMapV3).Bytes(); err == nil && len(raw) > 0 {
+			var env swrEnvelope[orgUserDeptCache]
+			if json.Unmarshal(raw, &env) == nil && len(env.Data.UserDept) > 0 {
+				c.orgMapMu.Lock()
+				c.orgUserDept = env.Data.UserDept
+				c.orgUserTopDept = env.Data.UserTopDept
+				c.orgUserDeptPath = env.Data.UserDeptPath
+				c.orgUserName = env.Data.UserName
+				c.orgUserNick = env.Data.UserNick
+				c.orgUserAvatar = env.Data.UserAvatar
+				c.orgTopDepts = env.Data.TopDepts
+				c.orgDeptCatalog = env.Data.DeptCatalog
+				c.orgMapExp = time.Now().Add(5 * time.Minute)
+				c.orgMapMu.Unlock()
+				if time.Since(time.Unix(env.FetchedAt, 0)) > orgUserMapSoftTTL {
+					go func() {
+						bgCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+						defer cancel()
+						if c.tryAcquireRefreshLock(bgCtx, "meeting_elf:lock:refresh_org_user_map", 90*time.Second) {
+							_, _, _ = c.RefreshOrgUserDeptMap(bgCtx)
+						}
+					}()
+				}
+				return env.Data.UserDept, env.Data.UserName, nil
+			}
+		}
+	}
+	return c.RefreshOrgUserDeptMap(ctx)
+}
+
+// RefreshOrgUserDeptMap 扫描飞书组织架构树（/contact/v3/departments/0/children?fetch_child=true + find_by_department）
+// 构建全公司在职员工 open_id -> 部门/一级部门/部门路径/头像/昵称 与全公司部门目录，写入 Redis 共享缓存。
+func (c *Client) RefreshOrgUserDeptMap(ctx context.Context) (map[string]string, map[string]string, error) {
+	token, err := c.TenantToken(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	deptRows, err := c.pagedItems(ctx, "/contact/v3/departments/0/children", "items", token, url.Values{
+		"fetch_child":        {"true"},
+		"department_id_type": {"open_department_id"},
+		"user_id_type":       {"open_id"},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	type deptMeta struct {
+		ID          string
+		Name        string
+		ParentID    string
+		MemberCount int
+		Depth       int
+		TopName     string
+		FullPath    string
+	}
+	depts := make(map[string]*deptMeta, len(deptRows))
+	deptOrder := make([]string, 0, len(deptRows))
+	topDepts := make([]string, 0, 16)
+	seenTop := map[string]bool{}
+	for _, row := range deptRows {
+		id, _ := row["open_department_id"].(string)
+		name, _ := row["name"].(string)
+		parentID, _ := row["parent_department_id"].(string)
+		cnt, _ := row["member_count"].(float64)
+		if st, ok := row["status"].(map[string]any); ok {
+			if del, _ := st["is_deleted"].(bool); del {
+				continue
+			}
+		}
+		id = strings.TrimSpace(id)
+		name = strings.TrimSpace(name)
+		parentID = strings.TrimSpace(parentID)
+		if id == "" || name == "" {
+			continue
+		}
+		depts[id] = &deptMeta{
+			ID:          id,
+			Name:        name,
+			ParentID:    parentID,
+			MemberCount: int(cnt),
+		}
+		deptOrder = append(deptOrder, id)
+		if (parentID == "" || parentID == "0") && !seenTop[name] {
+			seenTop[name] = true
+			topDepts = append(topDepts, name)
+		}
+	}
+
+	// 计算每个部门层级深度、一级部门名与完整路径（如 "组织效率部-数字化与流程效率组"）
+	var calcDepth func(id string, guard int) int
+	calcDepth = func(id string, guard int) int {
+		if guard > 12 {
+			return 1
+		}
+		d, ok := depts[id]
+		if !ok {
+			return 0
+		}
+		if d.Depth > 0 {
+			return d.Depth
+		}
+		if d.ParentID == "" || d.ParentID == "0" {
+			d.Depth = 1
+			d.TopName = d.Name
+			d.FullPath = d.Name
+			return 1
+		}
+		d.Depth = calcDepth(d.ParentID, guard+1) + 1
+		if p, pok := depts[d.ParentID]; pok {
+			if p.TopName != "" {
+				d.TopName = p.TopName
+			} else {
+				d.TopName = d.Name
+			}
+			if p.FullPath != "" {
+				d.FullPath = p.FullPath + "-" + d.Name
+			} else {
+				d.FullPath = d.Name
+			}
+		} else {
+			d.TopName = d.Name
+			d.FullPath = d.Name
+		}
+		return d.Depth
+	}
+	activeDepts := make([]*deptMeta, 0, len(depts))
+	for _, id := range deptOrder {
+		d := depts[id]
+		calcDepth(id, 0)
+		if d.TopName == "" {
+			d.TopName = d.Name
+		}
+		if d.FullPath == "" {
+			d.FullPath = d.Name
+		}
+		if d.MemberCount > 0 {
+			activeDepts = append(activeDepts, d)
+		}
+	}
+
+	userDept := make(map[string]string, 512)
+	userTopDept := make(map[string]string, 512)
+	userDeptPath := make(map[string]string, 512)
+	userDeptDepth := make(map[string]int, 512)
+	userName := make(map[string]string, 512)
+	userNick := make(map[string]string, 512)
+	userAvatar := make(map[string]string, 512)
+	deptMembers := make(map[string][]string, len(activeDepts))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+
+	for _, d := range activeDepts {
+		dm := d
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			uRows, uErr := c.pagedItems(ctx, "/contact/v3/users/find_by_department", "items", token, url.Values{
+				"department_id_type": {"open_department_id"},
+				"user_id_type":       {"open_id"},
+				"department_id":      {dm.ID},
+			})
+			if uErr != nil || len(uRows) == 0 {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			mids := make([]string, 0, len(uRows))
+			for _, row := range uRows {
+				oid, _ := row["open_id"].(string)
+				nm, _ := row["name"].(string)
+				nick, _ := row["nickname"].(string)
+				enName, _ := row["en_name"].(string)
+				isAgent, _ := row["is_agent"].(bool)
+				st, _ := row["status"].(map[string]any)
+				oid = strings.TrimSpace(oid)
+				nm = strings.TrimSpace(nm)
+				if oid == "" || isAgent {
+					continue
+				}
+				if b, _ := st["is_resigned"].(bool); b {
+					continue
+				}
+				if b, _ := st["is_frozen"].(bool); b {
+					continue
+				}
+				mids = append(mids, oid)
+				if nm != "" {
+					userName[oid] = nm
+				}
+				nk := strings.TrimSpace(nick)
+				if nk == "" {
+					nk = strings.TrimSpace(enName)
+				}
+				if nk != "" {
+					userNick[oid] = nk
+				}
+				if av, ok := row["avatar"].(map[string]any); ok {
+					if a72, _ := av["avatar_72"].(string); strings.TrimSpace(a72) != "" {
+						userAvatar[oid] = strings.TrimSpace(a72)
+					} else if a240, _ := av["avatar_240"].(string); strings.TrimSpace(a240) != "" {
+						userAvatar[oid] = strings.TrimSpace(a240)
+					}
+				}
+				if prevDepth, exists := userDeptDepth[oid]; !exists || dm.Depth >= prevDepth {
+					userDept[oid] = dm.Name
+					userTopDept[oid] = dm.TopName
+					userDeptPath[oid] = dm.FullPath
+					userDeptDepth[oid] = dm.Depth
+				}
+			}
+			if len(mids) > 0 {
+				deptMembers[dm.ID] = mids
+			}
+		}()
+	}
+	wg.Wait()
+
+	deptCatalog := make([]orgDeptEntry, 0, len(activeDepts))
+	for _, d := range activeDepts {
+		mids := deptMembers[d.ID]
+		cnt := d.MemberCount
+		if len(mids) > cnt {
+			cnt = len(mids)
+		}
+		deptCatalog = append(deptCatalog, orgDeptEntry{
+			ID:          d.ID,
+			Name:        d.Name,
+			Path:        d.FullPath,
+			MemberCount: cnt,
+			MemberIDs:   mids,
+		})
+	}
+
+	if len(userDept) > 0 {
+		c.orgMapMu.Lock()
+		c.orgUserDept = userDept
+		c.orgUserTopDept = userTopDept
+		c.orgUserDeptPath = userDeptPath
+		c.orgUserName = userName
+		c.orgUserNick = userNick
+		c.orgUserAvatar = userAvatar
+		c.orgTopDepts = topDepts
+		c.orgDeptCatalog = deptCatalog
+		c.orgMapExp = time.Now().Add(5 * time.Minute)
+		c.orgMapMu.Unlock()
+		if c.rdb != nil {
+			env := swrEnvelope[orgUserDeptCache]{
+				FetchedAt: time.Now().Unix(),
+				Data: orgUserDeptCache{
+					UserDept:     userDept,
+					UserTopDept:  userTopDept,
+					UserDeptPath: userDeptPath,
+					UserName:     userName,
+					UserNick:     userNick,
+					UserAvatar:   userAvatar,
+					TopDepts:     topDepts,
+					DeptCatalog:  deptCatalog,
+				},
+			}
+			if b, mErr := json.Marshal(env); mErr == nil {
+				_ = c.rdb.Set(ctx, redisOrgUserMapV3, b, orgUserMapHardTTL).Err()
+			}
+		}
+	}
+	return userDept, userName, nil
 }
 
 func (c *Client) RoomBusyBatch(ctx context.Context, roomIDs []string, startUnix, endUnix int64) (map[string][][2]int64, error) {
@@ -1126,9 +1595,19 @@ func (c *Client) BookEvent(ctx context.Context, requesterOpenID string, req Book
 	}
 
 	attendeeSet := map[string]bool{requesterOpenID: true}
+	chatSet := map[string]bool{}
 	for _, id := range req.AttendeeIDs {
+		id = strings.TrimSpace(id)
 		if strings.HasPrefix(id, "ou_") {
 			attendeeSet[id] = true
+		} else if strings.HasPrefix(id, "oc_") {
+			chatSet[id] = true
+		}
+	}
+	for _, cid := range req.AttendeeChatIDs {
+		cid = strings.TrimSpace(cid)
+		if strings.HasPrefix(cid, "oc_") {
+			chatSet[cid] = true
 		}
 	}
 	sortedUsers := make([]string, 0, len(attendeeSet))
@@ -1136,12 +1615,17 @@ func (c *Client) BookEvent(ctx context.Context, requesterOpenID string, req Book
 		sortedUsers = append(sortedUsers, id)
 	}
 	sort.Strings(sortedUsers)
+	sortedChats := make([]string, 0, len(chatSet))
+	for cid := range chatSet {
+		sortedChats = append(sortedChats, cid)
+	}
+	sort.Strings(sortedChats)
 
 	nonce := req.RequestID
 	if nonce == "" {
 		nonce = uuid.NewString()
 	}
-	idemSeed := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s", requesterOpenID, nonce, req.Title, req.StartUnix, req.EndUnix, strings.Join(sortedUsers, ","), req.RoomID)
+	idemSeed := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s", requesterOpenID, nonce, req.Title, req.StartUnix, req.EndUnix, strings.Join(sortedUsers, ","), strings.Join(sortedChats, ","), req.RoomID)
 	idemKey := uuid.NewSHA1(uuid.NameSpaceURL, []byte(idemSeed)).String()
 
 	eventsPath := "/calendar/v4/calendars/" + url.PathEscape(c.cfg.FeishuCalendar) + "/events"
@@ -1247,6 +1731,25 @@ func (c *Client) BookEvent(ctx context.Context, requesterOpenID string, req Book
 		}, token)
 	}
 
+	// 将通过飞书原生「选群」添加的群聊作为 chat 参与人写入飞书日程（整群成员自动收到日程邀请）
+	chatInviteWarn := ""
+	if len(sortedChats) > 0 {
+		chatAtts := make([]map[string]any, 0, len(sortedChats))
+		for _, cid := range sortedChats {
+			chatAtts = append(chatAtts, map[string]any{
+				"type":        "chat",
+				"chat_id":     cid,
+				"is_optional": false,
+			})
+		}
+		if _, _, chatErr := c.apiCall(ctx, http.MethodPost, attendeesPath, map[string]any{
+			"attendees":         chatAtts,
+			"need_notification": true,
+		}, token); chatErr != nil {
+			chatInviteWarn = "部分群聊参与人未能自动拉入日程（需机器人可见或群允许被拉日程）：" + chatErr.Error()
+		}
+	}
+
 	// 读回最新日程拿 meeting_url 和 auto_record
 	if detailOut, _, err := c.apiCall(ctx, http.MethodGet, eventsPath+"/"+url.PathEscape(eventID)+"?user_id_type=open_id&need_meeting_settings=true", nil, token); err == nil {
 		if d, ok := detailOut["data"].(map[string]any); ok {
@@ -1265,11 +1768,16 @@ func (c *Client) BookEvent(ctx context.Context, requesterOpenID string, req Book
 
 	// 可选：同步创建会议群（依赖 im:chat:create 权限，失败不阻断日程创建并如实提示）
 	chatID := ""
-	chatWarning := ""
+	chatWarning := chatInviteWarn
 	if req.CreateMeetingGroup {
 		cid, cErr := c.CreateMeetingChat(ctx, req.Title, requesterOpenID, sortedUsers, token)
 		if cErr != nil {
-			chatWarning = "日程已创建，但创建会议群失败（需开通飞书应用 im:chat:create 权限）：" + cErr.Error()
+			msg := "日程已创建，但创建会议群失败（需开通飞书应用 im:chat:create 权限）：" + cErr.Error()
+			if chatWarning != "" {
+				chatWarning += "；" + msg
+			} else {
+				chatWarning = msg
+			}
 		} else {
 			chatID = cid
 		}
@@ -1278,7 +1786,7 @@ func (c *Client) BookEvent(ctx context.Context, requesterOpenID string, req Book
 	// 乐观写入当日新占座时段并后台异步刷新缓存（即刻可见且不制造冷击穿）
 	dStr := time.Unix(req.StartUnix, 0).In(shanghaiLoc).Format("2006-01-02")
 	if c.rdb != nil && req.RoomID != "" {
-		busyKey := redisRoomBusyPfxV3 + dStr
+		busyKey := redisRoomBusyPfxV4 + dStr
 		if raw, err := c.rdb.Get(ctx, busyKey).Bytes(); err == nil && len(raw) > 0 {
 			var env swrEnvelope[map[string][]BusySlot]
 			if json.Unmarshal(raw, &env) == nil && env.Data != nil {
@@ -1760,6 +2268,32 @@ func (c *Client) ListEventAttendeeOpenIDs(ctx context.Context, eventID string) [
 	return out
 }
 
+// ListEventAttendeeOpenIDsCached 带 30 分钟 Redis 缓存读取飞书日程全部真人参会人 open_id（用于「会议基因」部门因子聚合）
+func (c *Client) ListEventAttendeeOpenIDsCached(ctx context.Context, eventID string) []string {
+	if eventID == "" || strings.HasPrefix(eventID, "evt_local_") || !c.cfg.FeishuReady() {
+		return nil
+	}
+	cacheKey := "meeting_elf:cache:ev_atts:" + eventID
+	if c.rdb != nil {
+		if raw, err := c.rdb.Get(ctx, cacheKey).Bytes(); err == nil && len(raw) > 0 {
+			var cached []string
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached
+			}
+		}
+	}
+	ids := c.ListEventAttendeeOpenIDs(ctx, eventID)
+	if ids == nil {
+		ids = []string{}
+	}
+	if c.rdb != nil {
+		if b, err := json.Marshal(ids); err == nil {
+			_ = c.rdb.Set(ctx, cacheKey, b, 30*time.Minute).Err()
+		}
+	}
+	return ids
+}
+
 type QCCardDim struct {
 	Label      string
 	Score      *int
@@ -2032,24 +2566,69 @@ func (c *Client) RecallQCCard(ctx context.Context, messageID string) error {
 	return err
 }
 
-func (c *Client) SearchContacts(ctx context.Context, keyword string) ([]Contact, error) {
+// SearchContactsAndDepts 搜索全公司联系人（含真实飞书头像、昵称与完整部门路径）及匹配部门（含成员列表）
+func (c *Client) SearchContactsAndDepts(ctx context.Context, keyword string) ([]Contact, []DeptSearchHit, error) {
 	keyword = strings.TrimSpace(keyword)
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+
+	c.orgMapMu.RLock()
+	nameMap := c.orgUserName
+	nickMap := c.orgUserNick
+	avatarMap := c.orgUserAvatar
+	pathMap := c.orgUserDeptPath
+	deptMap := c.orgUserDept
+	catalog := c.orgDeptCatalog
+	c.orgMapMu.RUnlock()
+
+	makeContact := func(id, fallbackName string) Contact {
+		nm := nameMap[id]
+		if nm == "" {
+			nm = fallbackName
+		}
+		dp := pathMap[id]
+		if dp == "" {
+			dp = deptMap[id]
+		}
+		return Contact{
+			ID:         id,
+			Name:       nm,
+			Nickname:   nickMap[id],
+			Avatar:     avatarMap[id],
+			Department: dp,
+		}
+	}
+
 	if keyword == "" {
 		out := make([]Contact, 0, len(c.cfg.BookingPeople))
 		for id, name := range c.cfg.BookingPeople {
-			out = append(out, Contact{ID: id, Name: name})
+			out = append(out, makeContact(id, name))
 		}
-		return out, nil
+		return out, []DeptSearchHit{}, nil
 	}
-	token, err := c.TenantToken(ctx)
-	if err == nil {
+
+	seen := map[string]bool{}
+	people := make([]Contact, 0, 24)
+	addPerson := func(id, fallbackName string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		ct := makeContact(id, fallbackName)
+		if ct.Name == "" {
+			return
+		}
+		seen[id] = true
+		people = append(people, ct)
+	}
+
+	// 1) 调用飞书花名册搜索（支持拼音如 zhu、中文、英文名模糊匹配）并用本地全员索引补全头像/昵称/部门路径
+	if token, err := c.TenantToken(ctx); err == nil {
 		resp, _, apiErr := c.apiCall(ctx, http.MethodPost, "/directory/v1/employees/search?employee_id_type=open_id", map[string]any{
 			"query":           keyword,
 			"page_request":    map[string]int{"page_size": 20},
-			"required_fields": []string{"base_info.employee_id", "base_info.name", "base_info.departments.name"},
+			"required_fields": []string{"base_info.employee_id", "base_info.name"},
 		}, token)
 		if apiErr == nil {
-			var res []Contact
 			data, _ := resp["data"].(map[string]any)
 			emps, _ := data["employees"].([]any)
 			for _, raw := range emps {
@@ -2059,24 +2638,261 @@ func (c *Client) SearchContacts(ctx context.Context, keyword string) ([]Contact,
 				nameObj, _ := base["name"].(map[string]any)
 				nameInner, _ := nameObj["name"].(map[string]any)
 				name, _ := nameInner["default_value"].(string)
-				if id != "" && name != "" {
-					res = append(res, Contact{ID: id, Name: name})
+				addPerson(id, name)
+			}
+		}
+	}
+
+	// 2) 本地内存全员索引补充匹配（支持按姓名、昵称/英文名、部门路径匹配）
+	low := strings.ToLower(keyword)
+	for id, nm := range nameMap {
+		if len(people) >= 25 {
+			break
+		}
+		if seen[id] {
+			continue
+		}
+		if strings.Contains(strings.ToLower(nm), low) ||
+			strings.Contains(strings.ToLower(nickMap[id]), low) ||
+			strings.Contains(strings.ToLower(pathMap[id]), low) {
+			addPerson(id, nm)
+		}
+	}
+
+	// 3) 匹配全公司部门（支持按部门名/完整路径搜索并一键拉入部门直属成员）
+	depts := make([]DeptSearchHit, 0, 8)
+	for _, d := range catalog {
+		if len(depts) >= 8 {
+			break
+		}
+		if strings.Contains(strings.ToLower(d.Name), low) || strings.Contains(strings.ToLower(d.Path), low) {
+			members := make([]Contact, 0, len(d.MemberIDs))
+			for i, mid := range d.MemberIDs {
+				if i >= 40 {
+					break
+				}
+				ct := makeContact(mid, "")
+				if ct.Name != "" {
+					members = append(members, ct)
 				}
 			}
-			if len(res) > 0 {
-				return res, nil
+			if len(members) == 0 && d.MemberCount <= 0 {
+				continue
+			}
+			depts = append(depts, DeptSearchHit{
+				ID:          d.ID,
+				Name:        d.Name,
+				Path:        d.Path,
+				MemberCount: d.MemberCount,
+				Members:     members,
+			})
+		}
+	}
+
+	if len(people) == 0 {
+		for id, name := range c.cfg.BookingPeople {
+			if strings.Contains(strings.ToLower(name), low) {
+				addPerson(id, name)
 			}
 		}
 	}
-	// 回退到已知联系人列表模糊匹配
-	var fallback []Contact
-	low := strings.ToLower(keyword)
-	for id, name := range c.cfg.BookingPeople {
-		if strings.Contains(strings.ToLower(name), low) {
-			fallback = append(fallback, Contact{ID: id, Name: name})
+	return people, depts, nil
+}
+
+func (c *Client) SearchContacts(ctx context.Context, keyword string) ([]Contact, error) {
+	people, _, err := c.SearchContactsAndDepts(ctx, keyword)
+	return people, err
+}
+
+// LookupOrgUserProfiles 从本地全员缓存快速返回头像、昵称与姓名->open_id 映射（用于会议室预约卡片展示预定者头像与发起单聊）
+func (c *Client) LookupOrgUserProfiles(ctx context.Context) (avatarByID, nickByID, idByName map[string]string) {
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+	c.orgMapMu.RLock()
+	defer c.orgMapMu.RUnlock()
+	avatarByID = make(map[string]string, len(c.orgUserAvatar))
+	for k, v := range c.orgUserAvatar {
+		avatarByID[k] = v
+	}
+	nickByID = make(map[string]string, len(c.orgUserNick))
+	for k, v := range c.orgUserNick {
+		nickByID[k] = v
+	}
+	idByName = make(map[string]string, len(c.orgUserName))
+	for uid, nm := range c.orgUserName {
+		k := strings.TrimSpace(nm)
+		if k != "" {
+			if _, exists := idByName[k]; !exists {
+				idByName[k] = uid
+			}
 		}
 	}
-	return fallback, nil
+	return avatarByID, nickByID, idByName
+}
+
+// GetUsersFreeBusy 批量查询指定参会人在给定日期与时间段的忙碌时段（MGET + 飞书 /freebusy/batch 每批 10 人 1 次请求 + 3 分钟缓存）
+func (c *Client) GetUsersFreeBusy(ctx context.Context, openIDs []string, dateStr string, startUnix, endUnix int64) map[string]UserBusyStatus {
+	res := make(map[string]UserBusyStatus, len(openIDs))
+	if len(openIDs) == 0 || !c.cfg.FeishuReady() {
+		return res
+	}
+	d, err := time.ParseInLocation("2006-01-02", dateStr, shanghaiLoc)
+	if err != nil {
+		if startUnix > 0 {
+			d = time.Unix(startUnix, 0).In(shanghaiLoc)
+		} else {
+			d = time.Now().In(shanghaiLoc)
+		}
+		dateStr = d.Format("2006-01-02")
+	}
+	dayStart := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, shanghaiLoc)
+	tMin := dayStart.Format(time.RFC3339)
+	tMax := dayStart.Add(24 * time.Hour).Format(time.RFC3339)
+
+	seen := map[string]bool{}
+	uniqueIDs := make([]string, 0, len(openIDs))
+	for _, id := range openIDs {
+		id = strings.TrimSpace(id)
+		if strings.HasPrefix(id, "ou_") && !seen[id] {
+			seen[id] = true
+			uniqueIDs = append(uniqueIDs, id)
+			if len(uniqueIDs) >= 50 {
+				break
+			}
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return res
+	}
+
+	type busyPair struct {
+		Start int64 `json:"s"`
+		End   int64 `json:"e"`
+	}
+
+	userPairs := make(map[string][]busyPair, len(uniqueIDs))
+	missIDs := make([]string, 0, len(uniqueIDs))
+
+	// 1) 一次性 Redis MGET 读取已缓存的当日忙闲
+	if c.rdb != nil {
+		keys := make([]string, len(uniqueIDs))
+		for i, uid := range uniqueIDs {
+			keys[i] = fmt.Sprintf("meeting_elf:cache:user_fb:%s:%s", uid, dateStr)
+		}
+		if vals, mErr := c.rdb.MGet(ctx, keys...).Result(); mErr == nil && len(vals) == len(uniqueIDs) {
+			for i, v := range vals {
+				var rawBytes []byte
+				switch tv := v.(type) {
+				case string:
+					rawBytes = []byte(tv)
+				case []byte:
+					rawBytes = tv
+				}
+				if len(rawBytes) > 0 {
+					var pairs []busyPair
+					if json.Unmarshal(rawBytes, &pairs) == nil {
+						userPairs[uniqueIDs[i]] = pairs
+						continue
+					}
+				}
+				missIDs = append(missIDs, uniqueIDs[i])
+			}
+		} else {
+			missIDs = append(missIDs, uniqueIDs...)
+		}
+	} else {
+		missIDs = append(missIDs, uniqueIDs...)
+	}
+
+	// 2) 未命中部分按每批 10 人并发调用飞书 /calendar/v4/freebusy/batch（1 次请求查 10 人）
+	if len(missIDs) > 0 {
+		if token, tokErr := c.TenantToken(ctx); tokErr == nil {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for i := 0; i < len(missIDs); i += 10 {
+				end := i + 10
+				if end > len(missIDs) {
+					end = len(missIDs)
+				}
+				batch := missIDs[i:end]
+				wg.Add(1)
+				go func(ids []string) {
+					defer wg.Done()
+					out, _, apiErr := c.apiCall(ctx, http.MethodPost, "/calendar/v4/freebusy/batch?user_id_type=open_id", map[string]any{
+						"time_min": tMin,
+						"time_max": tMax,
+						"user_ids": ids,
+					}, token)
+					if apiErr != nil {
+						return
+					}
+					data, _ := out["data"].(map[string]any)
+					lists, _ := data["freebusy_lists"].([]any)
+					batchResult := make(map[string][]busyPair, len(ids))
+					for _, uid := range ids {
+						batchResult[uid] = []busyPair{}
+					}
+					for _, raw := range lists {
+						entry, _ := raw.(map[string]any)
+						uid, _ := entry["user_id"].(string)
+						if uid == "" {
+							continue
+						}
+						items, _ := entry["freebusy_items"].([]any)
+						pairs := make([]busyPair, 0, len(items))
+						for _, it := range items {
+							m, _ := it.(map[string]any)
+							stStr, _ := m["start_time"].(string)
+							etStr, _ := m["end_time"].(string)
+							st, e1 := time.Parse(time.RFC3339, stStr)
+							et, e2 := time.Parse(time.RFC3339, etStr)
+							if e1 == nil && e2 == nil && et.After(st) {
+								pairs = append(pairs, busyPair{Start: st.Unix(), End: et.Unix()})
+							}
+						}
+						batchResult[uid] = pairs
+					}
+					mu.Lock()
+					for uid, pairs := range batchResult {
+						userPairs[uid] = pairs
+					}
+					mu.Unlock()
+
+					if c.rdb != nil {
+						pipe := c.rdb.Pipeline()
+						for uid, pairs := range batchResult {
+							if b, mErr := json.Marshal(pairs); mErr == nil {
+								cacheKey := fmt.Sprintf("meeting_elf:cache:user_fb:%s:%s", uid, dateStr)
+								pipe.Set(ctx, cacheKey, b, 3*time.Minute)
+							}
+						}
+						_, _ = pipe.Exec(ctx)
+					}
+				}(batch)
+			}
+			wg.Wait()
+		}
+	}
+
+	// 3) 组装返回（含全天 slots，供前端改时间时 0ms 本地秒算冲突）
+	for _, uid := range uniqueIDs {
+		pairs := userPairs[uid]
+		slots := make([][2]int64, 0, len(pairs))
+		var stOut UserBusyStatus
+		for _, p := range pairs {
+			slots = append(slots, [2]int64{p.Start, p.End})
+			if !stOut.Busy && startUnix > 0 && endUnix > startUnix && startUnix < p.End && endUnix > p.Start {
+				stOut.Busy = true
+				stOut.ConflictRange = fmt.Sprintf(
+					"%s–%s",
+					time.Unix(p.Start, 0).In(shanghaiLoc).Format("15:04"),
+					time.Unix(p.End, 0).In(shanghaiLoc).Format("15:04"),
+				)
+			}
+		}
+		stOut.Slots = slots
+		res[uid] = stOut
+	}
+	return res
 }
 
 // DeleteEvent 取消飞书日程
@@ -2288,7 +3104,18 @@ func (c *Client) refreshOrgChildren(ctx context.Context, deptID string) ([]OrgDe
 				if b, _ := st["is_frozen"].(bool); b {
 					continue
 				}
-				people = append(people, Contact{ID: id, Name: name})
+				nick, _ := row["nickname"].(string)
+				if nick == "" {
+					nick, _ = row["en_name"].(string)
+				}
+				avatar := ""
+				if avObj, ok := row["avatar"].(map[string]any); ok {
+					avatar, _ = avObj["avatar_72"].(string)
+					if avatar == "" {
+						avatar, _ = avObj["avatar_origin"].(string)
+					}
+				}
+				people = append(people, Contact{ID: id, Name: name, Nickname: nick, Avatar: avatar})
 			}
 		}
 	}
@@ -2368,4 +3195,826 @@ func (c *Client) UploadCalendarAttachment(ctx context.Context, fileName string, 
 		return "", errors.New("飞书未返回 file_token")
 	}
 	return ft, nil
+}
+
+// VCParticipantDetail 飞书视频会议线上参会人脱敏明细
+type VCParticipantDetail struct {
+	OpenID       string `json:"openId,omitempty"`
+	Name         string `json:"name"`
+	Department   string `json:"department,omitempty"`
+	IsHost       bool   `json:"isHost"`
+	IsCohost     bool   `json:"isCohost"`
+	IsExternal   bool   `json:"isExternal"`
+	Device       string `json:"device,omitempty"`
+	Location     string `json:"location,omitempty"`
+	JoinTime     string `json:"joinTime,omitempty"`
+	LeaveTime    string `json:"leaveTime,omitempty"`
+	DurationSec  int64  `json:"durationSec"`
+	DurationText string `json:"durationText,omitempty"`
+	LeaveReason  string `json:"leaveReason,omitempty"`
+	Audio        bool   `json:"audio"`
+	Video        bool   `json:"video"`
+	Sharing      bool   `json:"sharing"`
+}
+
+// VCSessionDetail 单场飞书视频会议实时/历史运行详情
+type VCSessionDetail struct {
+	VCMeetingID                 string                `json:"vcMeetingId"`
+	Topic                       string                `json:"topic"`
+	MeetingNo                   string                `json:"meetingNo"`
+	Status                      int                   `json:"status"`      // 1=呼叫中, 2=进行中, 3=已结束
+	StatusLabel                 string                `json:"statusLabel"` // 呼叫中 / 进行中 / 已结束
+	StartTime                   int64                 `json:"startTime"`
+	EndTime                     int64                 `json:"endTime"`
+	StartTimeText               string                `json:"startTimeText,omitempty"`
+	EndTimeText                 string                `json:"endTimeText,omitempty"`
+	DurationSec                 int64                 `json:"durationSec"`
+	ParticipantCount            int                   `json:"participantCount"`
+	ParticipantCountAccumulated int                   `json:"participantCountAccumulated"`
+	NoteID                      string                `json:"noteId,omitempty"`
+	HasNote                     bool                  `json:"hasNote"`
+	IsExternal                  bool                  `json:"isExternal"`
+	AppLink                     string                `json:"appLink,omitempty"`
+	RecordingURL                string                `json:"recordingUrl,omitempty"`
+	RecordingDurationMs         int64                 `json:"recordingDurationMs,omitempty"`
+	UseAudio                    bool                  `json:"useAudio"`
+	UseVideo                    bool                  `json:"useVideo"`
+	UseRecording                bool                  `json:"useRecording"`
+	UseShareScreen              bool                  `json:"useShareScreen"`
+	UseFollowScreen             bool                  `json:"useFollowScreen"`
+	UsePSTN                     bool                  `json:"usePstn"`
+	Participants                []VCParticipantDetail `json:"participants"`
+}
+
+func formatDurationCN(sec int64) string {
+	if sec <= 0 {
+		return "0秒"
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d小时%d分", h, m)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%d分%d秒", m, s)
+	}
+	return fmt.Sprintf("%d秒", s)
+}
+
+func parseInt64Any(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		return int64(t)
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
+
+func formatClockUnix(ts int64) string {
+	if ts <= 0 {
+		return ""
+	}
+	return time.Unix(ts, 0).In(shanghaiLoc).Format("15:04:05")
+}
+
+func trimFeishuTimeLabel(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// 形如 "2026.12.02 18:48:55 (GMT+08:00)" -> "18:48:55"
+	if idx := strings.Index(s, " "); idx > 0 {
+		rest := strings.TrimSpace(s[idx+1:])
+		if sp := strings.Index(rest, " "); sp > 0 {
+			return rest[:sp]
+		}
+		return rest
+	}
+	return s
+}
+
+// GetVCMeetingLiveDetail 按 9 位会议号与日期窗口查询飞书视频会议实时/历史详情（带 Redis 短缓存）
+func (c *Client) GetVCMeetingLiveDetail(ctx context.Context, meetingNo string, startUnix, endUnix int64) ([]VCSessionDetail, error) {
+	meetingNo = strings.TrimSpace(meetingNo)
+	if meetingNo == "" || !c.cfg.FeishuReady() {
+		return []VCSessionDetail{}, nil
+	}
+	cacheKey := fmt.Sprintf("meeting_elf:cache:vc_detail_v1:%s:%d:%d", meetingNo, startUnix, endUnix)
+	if c.rdb != nil {
+		if raw, err := c.rdb.Get(ctx, cacheKey).Bytes(); err == nil && len(raw) > 0 {
+			var cached []VCSessionDetail
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
+
+	token, err := c.TenantToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	q := url.Values{
+		"meeting_no": {meetingNo},
+		"start_time": {strconv.FormatInt(startUnix, 10)},
+		"end_time":   {strconv.FormatInt(endUnix, 10)},
+		"page_size":  {"10"},
+	}
+	listResp, _, err := c.apiCall(ctx, http.MethodGet, "/vc/v1/meetings/list_by_no?"+q.Encode(), nil, token)
+	if err != nil {
+		return nil, err
+	}
+	listData, _ := listResp["data"].(map[string]any)
+	briefs, _ := listData["meeting_briefs"].([]any)
+	if len(briefs) == 0 {
+		if c.rdb != nil {
+			_ = c.rdb.Set(ctx, cacheKey, "[]", 30*time.Second).Err()
+		}
+		return []VCSessionDetail{}, nil
+	}
+
+	deptByOID, nameByOID, _ := c.GetOrgUserDeptMapCached(ctx)
+
+	maxSessions := len(briefs)
+	if maxSessions > 5 {
+		maxSessions = 5
+	}
+	sessions := make([]VCSessionDetail, 0, maxSessions)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for i := 0; i < maxSessions; i++ {
+		bm, _ := briefs[i].(map[string]any)
+		vcID, _ := bm["id"].(string)
+		vcID = strings.TrimSpace(vcID)
+		if vcID == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			detailPath := "/vc/v1/meetings/" + url.PathEscape(id) + "?with_participants=true&with_meeting_ability=true&user_id_type=open_id"
+			detResp, _, dErr := c.apiCall(ctx, http.MethodGet, detailPath, nil, token)
+			if dErr != nil {
+				return
+			}
+			dData, _ := detResp["data"].(map[string]any)
+			mObj, _ := dData["meeting"].(map[string]any)
+			if mObj == nil {
+				return
+			}
+
+			statusInt := int(parseInt64Any(mObj["status"]))
+			statusLabel := "未知"
+			switch statusInt {
+			case 1:
+				statusLabel = "呼叫中"
+			case 2:
+				statusLabel = "进行中"
+			case 3:
+				statusLabel = "已结束"
+			}
+			st := parseInt64Any(mObj["start_time"])
+			et := parseInt64Any(mObj["end_time"])
+			durSec := int64(0)
+			if st > 0 {
+				if et > st {
+					durSec = et - st
+				} else if statusInt == 2 {
+					nowSec := time.Now().Unix()
+					if nowSec > st {
+						durSec = nowSec - st
+					}
+				}
+			}
+
+			topic, _ := mObj["topic"].(string)
+			mno, _ := mObj["meeting_no"].(string)
+			noteID, _ := mObj["note_id"].(string)
+			appLink, _ := mObj["app_link"].(string)
+			isExt, _ := mObj["is_external_to_operator"].(bool)
+			pCount := int(parseInt64Any(mObj["participant_count"]))
+			pAccum := int(parseInt64Any(mObj["participant_count_accumulated"]))
+
+			ability, _ := mObj["ability"].(map[string]any)
+			useAudio, _ := ability["use_audio"].(bool)
+			useVideo, _ := ability["use_video"].(bool)
+			useRec, _ := ability["use_recording"].(bool)
+			useShare, _ := ability["use_share_screen"].(bool)
+			useFollow, _ := ability["use_follow_screen"].(bool)
+			usePSTN, _ := ability["use_pstn"].(bool)
+
+			// 1) 从 meetings/{id}.participants 解析基础参会人 + 主持人标记
+			rawParts, _ := mObj["participants"].([]any)
+			baseParts := make([]VCParticipantDetail, 0, len(rawParts))
+			hostByName := map[string]bool{}
+			cohostByName := map[string]bool{}
+			for _, rp := range rawParts {
+				pm, _ := rp.(map[string]any)
+				oid, _ := pm["id"].(string)
+				isHost, _ := pm["is_host"].(bool)
+				isCohost, _ := pm["is_cohost"].(bool)
+				pExt, _ := pm["is_external"].(bool)
+				fj := parseInt64Any(pm["first_join_time"])
+				fl := parseInt64Any(pm["final_leave_time"])
+				inDur := parseInt64Any(pm["in_meeting_duration"])
+				name := nameByOID[oid]
+				dept := deptByOID[oid]
+				if name == "" {
+					if pExt {
+						name = "外部参会人"
+					} else if oid != "" {
+						name = oid
+					} else {
+						name = "参会人"
+					}
+				}
+				if isHost {
+					hostByName[name] = true
+				}
+				if isCohost {
+					cohostByName[name] = true
+				}
+				baseParts = append(baseParts, VCParticipantDetail{
+					OpenID:       oid,
+					Name:         name,
+					Department:   dept,
+					IsHost:       isHost,
+					IsCohost:     isCohost,
+					IsExternal:   pExt,
+					JoinTime:     formatClockUnix(fj),
+					LeaveTime:    formatClockUnix(fl),
+					DurationSec:  inDur,
+					DurationText: formatDurationCN(inDur),
+				})
+			}
+
+			// 2) 并发补充：录制链接 + participant_list（含设备、城市、离会原因、音视频/共享标记）
+			var subWg sync.WaitGroup
+			var recURL string
+			var recDurMs int64
+			var richParts []VCParticipantDetail
+
+			if useRec {
+				subWg.Add(1)
+				go func() {
+					defer subWg.Done()
+					recResp, _, rErr := c.apiCall(ctx, http.MethodGet, "/vc/v1/meetings/"+url.PathEscape(id)+"/recording", nil, token)
+					if rErr != nil {
+						return
+					}
+					rData, _ := recResp["data"].(map[string]any)
+					recObj, _ := rData["recording"].(map[string]any)
+					if recObj != nil {
+						recURL, _ = recObj["url"].(string)
+						recDurMs = parseInt64Any(recObj["duration"])
+					}
+				}()
+			}
+
+			if st > 0 && (statusInt == 2 || statusInt == 3) {
+				subWg.Add(1)
+				go func() {
+					defer subWg.Done()
+					ms := "2" // 已结束
+					qEnd := et
+					if statusInt == 2 {
+						ms = "1" // 进行中
+						qEnd = time.Now().Unix()
+					}
+					if qEnd <= st {
+						qEnd = st + 60
+					}
+					pq := url.Values{
+						"meeting_start_time": {strconv.FormatInt(st, 10)},
+						"meeting_end_time":   {strconv.FormatInt(qEnd, 10)},
+						"meeting_status":     {ms},
+						"meeting_no":         {mno},
+						"user_id_type":       {"open_id"},
+						"page_size":          {"50"},
+					}
+					pResp, _, pErr := c.apiCall(ctx, http.MethodGet, "/vc/v1/participant_list?"+pq.Encode(), nil, token)
+					if pErr != nil {
+						return
+					}
+					pData, _ := pResp["data"].(map[string]any)
+					items, _ := pData["participants"].([]any)
+					for _, item := range items {
+						im, _ := item.(map[string]any)
+						pName, _ := im["participant_name"].(string)
+						pDept, _ := im["department"].(string)
+						device, _ := im["device"].(string)
+						loc, _ := im["location"].(string)
+						jTime, _ := im["join_time"].(string)
+						lTime, _ := im["leave_time"].(string)
+						inStr, _ := im["time_in_meeting"].(string)
+						lReason, _ := im["leave_reason"].(string)
+						pExt, _ := im["is_external"].(bool)
+						pAudio, _ := im["audio"].(bool)
+						pVideo, _ := im["video"].(bool)
+						pShare, _ := im["sharing"].(bool)
+
+						// 尝试匹配主持人/联席主持人（participant_name 可能是 "吴伟(Ben)"）
+						isH, isCH := false, false
+						for bn := range hostByName {
+							if bn != "" && (pName == bn || strings.HasPrefix(pName, bn+"(") || strings.HasPrefix(pName, bn+"（")) {
+								isH = true
+								break
+							}
+						}
+						for bn := range cohostByName {
+							if bn != "" && (pName == bn || strings.HasPrefix(pName, bn+"(") || strings.HasPrefix(pName, bn+"（")) {
+								isCH = true
+								break
+							}
+						}
+						richParts = append(richParts, VCParticipantDetail{
+							Name:         strings.TrimSpace(pName),
+							Department:   strings.TrimSpace(pDept),
+							IsHost:       isH,
+							IsCohost:     isCH,
+							IsExternal:   pExt,
+							Device:       strings.TrimSpace(device),
+							Location:     strings.TrimSpace(loc),
+							JoinTime:     trimFeishuTimeLabel(jTime),
+							LeaveTime:    trimFeishuTimeLabel(lTime),
+							DurationText: strings.TrimSpace(inStr),
+							LeaveReason:  strings.TrimSpace(lReason),
+							Audio:        pAudio,
+							Video:        pVideo,
+							Sharing:      pShare,
+						})
+					}
+				}()
+			}
+			subWg.Wait()
+
+			finalParts := baseParts
+			if len(richParts) > 0 {
+				finalParts = richParts
+			}
+			if pCount == 0 && len(finalParts) > 0 {
+				pCount = len(finalParts)
+			}
+
+			sess := VCSessionDetail{
+				VCMeetingID:                 id,
+				Topic:                       strings.TrimSpace(topic),
+				MeetingNo:                   strings.TrimSpace(mno),
+				Status:                      statusInt,
+				StatusLabel:                 statusLabel,
+				StartTime:                   st,
+				EndTime:                     et,
+				StartTimeText:               formatClockUnix(st),
+				EndTimeText:                 formatClockUnix(et),
+				DurationSec:                 durSec,
+				ParticipantCount:            pCount,
+				ParticipantCountAccumulated: pAccum,
+				NoteID:                      strings.TrimSpace(noteID),
+				HasNote:                     strings.TrimSpace(noteID) != "",
+				IsExternal:                  isExt,
+				AppLink:                     strings.TrimSpace(appLink),
+				RecordingURL:                strings.TrimSpace(recURL),
+				RecordingDurationMs:         recDurMs,
+				UseAudio:                    useAudio,
+				UseVideo:                    useVideo,
+				UseRecording:                useRec,
+				UseShareScreen:              useShare,
+				UseFollowScreen:             useFollow,
+				UsePSTN:                     usePSTN,
+				Participants:                finalParts,
+			}
+			mu.Lock()
+			sessions = append(sessions, sess)
+			mu.Unlock()
+		}(vcID)
+	}
+	wg.Wait()
+
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].StartTime > sessions[j].StartTime
+	})
+
+	if c.rdb != nil {
+		ttl := 3 * time.Minute
+		for _, s := range sessions {
+			if s.Status == 1 || s.Status == 2 {
+				ttl = 15 * time.Second
+				break
+			}
+		}
+		if b, mErr := json.Marshal(sessions); mErr == nil {
+			_ = c.rdb.Set(ctx, cacheKey, b, ttl).Err()
+		}
+	}
+	return sessions, nil
+}
+
+// GetJSAPITicket 获取并缓存飞书网页应用 jsapi_ticket（有效期 2 小时，提前 5 分钟过期刷新）
+func (c *Client) GetJSAPITicket(ctx context.Context) (string, error) {
+	if !c.cfg.FeishuReady() {
+		return "", errors.New("飞书应用凭据未配置")
+	}
+	const redisTicketKey = "meeting_elf:cache:feishu_jsapi_ticket"
+
+	c.jsapiMu.Lock()
+	if c.jsapiTicket != "" && time.Now().Before(c.jsapiExp) {
+		t := c.jsapiTicket
+		c.jsapiMu.Unlock()
+		return t, nil
+	}
+	c.jsapiMu.Unlock()
+
+	if c.rdb != nil {
+		if raw, err := c.rdb.Get(ctx, redisTicketKey).Result(); err == nil && strings.TrimSpace(raw) != "" {
+			c.jsapiMu.Lock()
+			c.jsapiTicket = strings.TrimSpace(raw)
+			c.jsapiExp = time.Now().Add(5 * time.Minute)
+			c.jsapiMu.Unlock()
+			return strings.TrimSpace(raw), nil
+		}
+	}
+
+	token, err := c.TenantToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	out, _, err := c.apiCall(ctx, http.MethodPost, "/jssdk/ticket/get", map[string]any{}, token)
+	if err != nil {
+		return "", err
+	}
+	data, _ := out["data"].(map[string]any)
+	ticket, _ := data["ticket"].(string)
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" {
+		return "", errors.New("飞书未返回有效的 jsapi_ticket")
+	}
+	expireIn := 7200
+	if expF, ok := data["expire_in"].(float64); ok && expF > 600 {
+		expireIn = int(expF)
+	}
+	ttl := time.Duration(expireIn-300) * time.Second
+	if ttl < 5*time.Minute {
+		ttl = 5 * time.Minute
+	}
+	if c.rdb != nil {
+		_ = c.rdb.Set(ctx, redisTicketKey, ticket, ttl).Err()
+	}
+	c.jsapiMu.Lock()
+	c.jsapiTicket = ticket
+	c.jsapiExp = time.Now().Add(ttl)
+	c.jsapiMu.Unlock()
+	return ticket, nil
+}
+
+// SignJSAPI 按飞书官方规范生成 h5sdk.config 鉴权参数（13 位毫秒级时间戳 + 小写 SHA1 签名）
+func (c *Client) SignJSAPI(ctx context.Context, rawURL string) (*JSAPIConfig, error) {
+	cleanURL := strings.TrimSpace(rawURL)
+	if idx := strings.Index(cleanURL, "#"); idx >= 0 {
+		cleanURL = cleanURL[:idx]
+	}
+	if cleanURL == "" {
+		return nil, errors.New("页面 URL 不能为空")
+	}
+	ticket, err := c.GetJSAPITicket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nonceStr := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	tsMs := time.Now().UnixMilli()
+	verifyStr := fmt.Sprintf("jsapi_ticket=%s&noncestr=%s&timestamp=%d&url=%s", ticket, nonceStr, tsMs, cleanURL)
+	sum := sha1.Sum([]byte(verifyStr))
+	sig := strings.ToLower(hex.EncodeToString(sum[:]))
+	return &JSAPIConfig{
+		AppID:     c.cfg.FeishuAppID,
+		Timestamp: tsMs,
+		NonceStr:  nonceStr,
+		Signature: sig,
+	}, nil
+}
+
+// ResolveDepartmentMembers 将飞书部门 open_department_id 批量展开为在职成员（含头像与部门路径）
+func (c *Client) ResolveDepartmentMembers(ctx context.Context, deptIDs []string) []Contact {
+	if len(deptIDs) == 0 {
+		return []Contact{}
+	}
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+
+	c.orgMapMu.RLock()
+	catalog := c.orgDeptCatalog
+	nameMap := c.orgUserName
+	nickMap := c.orgUserNick
+	avatarMap := c.orgUserAvatar
+	pathMap := c.orgUserDeptPath
+	c.orgMapMu.RUnlock()
+
+	catalogByID := make(map[string]orgDeptEntry, len(catalog))
+	for _, d := range catalog {
+		catalogByID[d.ID] = d
+	}
+
+	seen := map[string]bool{}
+	out := make([]Contact, 0, 32)
+	addMember := func(uid, fallbackName, fallbackNick, fallbackAvatar, fallbackDept string) {
+		if uid == "" || seen[uid] || len(out) >= 120 {
+			return
+		}
+		nm := nameMap[uid]
+		if nm == "" {
+			nm = fallbackName
+		}
+		if nm == "" {
+			return
+		}
+		nick := nickMap[uid]
+		if nick == "" {
+			nick = fallbackNick
+		}
+		av := avatarMap[uid]
+		if av == "" {
+			av = fallbackAvatar
+		}
+		dp := pathMap[uid]
+		if dp == "" {
+			dp = fallbackDept
+		}
+		seen[uid] = true
+		out = append(out, Contact{
+			ID:         uid,
+			Name:       nm,
+			Nickname:   nick,
+			Avatar:     av,
+			Department: dp,
+		})
+	}
+
+	token, tokErr := c.TenantToken(ctx)
+	for _, rawID := range deptIDs {
+		did := strings.TrimSpace(rawID)
+		if did == "" {
+			continue
+		}
+		if entry, ok := catalogByID[did]; ok {
+			for _, mid := range entry.MemberIDs {
+				addMember(mid, "", "", "", entry.Path)
+			}
+			// 若选中的是上级部门，同步递归展开其子部门成员（上限 120 人）
+			if entry.Path != "" {
+				prefix := entry.Path + "-"
+				for _, sub := range catalog {
+					if strings.HasPrefix(sub.Path, prefix) {
+						for _, mid := range sub.MemberIDs {
+							addMember(mid, "", "", "", sub.Path)
+						}
+					}
+				}
+			}
+			if len(out) > 0 {
+				continue
+			}
+		}
+		if tokErr != nil {
+			continue
+		}
+		if uRows, uErr := c.pagedItems(ctx, "/contact/v3/users/find_by_department", "items", token, url.Values{
+			"department_id_type": {"open_department_id"},
+			"user_id_type":       {"open_id"},
+			"department_id":      {did},
+		}); uErr == nil {
+			for _, row := range uRows {
+				id, _ := row["open_id"].(string)
+				name, _ := row["name"].(string)
+				isAgent, _ := row["is_agent"].(bool)
+				st, _ := row["status"].(map[string]any)
+				if id == "" || name == "" || isAgent {
+					continue
+				}
+				if b, _ := st["is_resigned"].(bool); b {
+					continue
+				}
+				if b, _ := st["is_frozen"].(bool); b {
+					continue
+				}
+				nick, _ := row["nickname"].(string)
+				if nick == "" {
+					nick, _ = row["en_name"].(string)
+				}
+				av := ""
+				if avObj, ok := row["avatar"].(map[string]any); ok {
+					av, _ = avObj["avatar_72"].(string)
+					if av == "" {
+						av, _ = avObj["avatar_origin"].(string)
+					}
+				}
+				addMember(id, name, nick, av, "")
+			}
+		}
+	}
+	return out
+}
+
+type P2PResolveItem struct {
+	ChatID       string `json:"chatId"`
+	OpenID       string `json:"openId,omitempty"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	ChatTypeHint string `json:"chatTypeHint,omitempty"` // "p2p" | "group" | ""
+	HasUserType  bool   `json:"hasUserType,omitempty"`
+}
+
+type ResolvedP2PContact struct {
+	ChatID     string `json:"chatId"`
+	OpenID     string `json:"openId,omitempty"`
+	Kind       string `json:"kind"` // "user" | "chat" | "external"
+	Name       string `json:"name"`
+	Nickname   string `json:"nickname,omitempty"`
+	Avatar     string `json:"avatar,omitempty"`
+	Department string `json:"department,omitempty"`
+	IsExternal bool   `json:"isExternal"`
+}
+
+func extractAvatarKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if i := strings.Index(s, "?"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndex(s, "/"); i >= 0 && i+1 < len(s) {
+		s = s[i+1:]
+	}
+	// 飞书头像 URL 末段常见格式如 v3_00xx_uuid_g.jpg 或 72x72_xxx，去掉扩展名
+	s = strings.TrimSuffix(s, ".jpg")
+	s = strings.TrimSuffix(s, ".png")
+	s = strings.TrimSuffix(s, ".webp")
+	if len(s) < 10 {
+		return ""
+	}
+	return strings.ToLower(s)
+}
+
+func stripParenSuffix(name string) string {
+	s := strings.TrimSpace(name)
+	for _, sep := range []string{"(", "（"} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	return s
+}
+
+// ResolveP2PChats 将 tt.chooseChat 返回的所有条目精准区分并解析：内部同事还原为真实 open_id（恢复忙闲冲突检测），群聊标 chat，外部人标 external
+func (c *Client) ResolveP2PChats(ctx context.Context, requesterOpenID string, items []P2PResolveItem) []ResolvedP2PContact {
+	if len(items) == 0 {
+		return []ResolvedP2PContact{}
+	}
+	_, _, _ = c.GetOrgUserDeptMapCached(ctx)
+
+	c.orgMapMu.RLock()
+	nameMap := c.orgUserName
+	nickMap := c.orgUserNick
+	avatarMap := c.orgUserAvatar
+	pathMap := c.orgUserDeptPath
+	c.orgMapMu.RUnlock()
+
+	avatarIndex := make(map[string]string, len(avatarMap))
+	for uid, av := range avatarMap {
+		if key := extractAvatarKey(av); key != "" {
+			avatarIndex[key] = uid
+		}
+	}
+	nameIndex := make(map[string][]string, len(nameMap))
+	for uid, nm := range nameMap {
+		k := strings.ToLower(strings.TrimSpace(nm))
+		if k != "" {
+			nameIndex[k] = append(nameIndex[k], uid)
+		}
+	}
+
+	token, _ := c.TenantToken(ctx)
+	results := make([]ResolvedP2PContact, 0, len(items))
+
+	for _, it := range items {
+		rawName := strings.TrimSpace(it.Name)
+		baseName := stripParenSuffix(rawName)
+		hint := strings.ToLower(strings.TrimSpace(it.ChatTypeHint))
+		matchedUID := ""
+
+		// 0) 若前端已直接拿到 ou_ open_id
+		if strings.HasPrefix(it.OpenID, "ou_") {
+			matchedUID = it.OpenID
+		} else if strings.HasPrefix(it.ChatID, "ou_") {
+			matchedUID = it.ChatID
+		}
+
+		// 1) 优先通过头像指纹精确匹配内部同事（群聊绝不会复用员工个人头像哈希）
+		if matchedUID == "" {
+			if key := extractAvatarKey(it.Avatar); key != "" {
+				if uid, ok := avatarIndex[key]; ok {
+					matchedUID = uid
+				}
+			}
+		}
+
+		// 2) 通过姓名 / 昵称在本地 1000+ 全员索引中精确匹配（覆盖无自定义照片、用默认文字头像的同事如「谭杰」；
+		// 即使客户端 SDK 未返回或误报 chatType，短人名且不含「群」字仍能精准命中唯一同事）
+		canMatchByName := baseName != "" && (hint != "group" || (len([]rune(baseName)) <= 4 && !strings.Contains(rawName, "群")))
+		if matchedUID == "" && canMatchByName {
+			if uids := nameIndex[strings.ToLower(baseName)]; len(uids) == 1 {
+				matchedUID = uids[0]
+			} else if len(uids) > 1 {
+				lowRaw := strings.ToLower(rawName)
+				for _, uid := range uids {
+					nk := strings.ToLower(strings.TrimSpace(nickMap[uid]))
+					if nk != "" && strings.Contains(lowRaw, nk) {
+						matchedUID = uid
+						break
+					}
+				}
+				if matchedUID == "" {
+					matchedUID = uids[0]
+				}
+			}
+		}
+
+		// 3) 仅对极少数可能是新入职同事的短人名并发查花名册，避免对群聊/外部联系人做无效串行慢请求
+		// （已移除会触发大量无权限慢失败的 /im/v1/chats/:id/members 串行调用）
+		if matchedUID == "" && hint != "group" && baseName != "" && len([]rune(baseName)) <= 4 && !strings.Contains(rawName, "群") && token != "" {
+			if resp, _, apiErr := c.apiCall(ctx, http.MethodPost, "/directory/v1/employees/search?employee_id_type=open_id", map[string]any{
+				"query":           baseName,
+				"page_request":    map[string]int{"page_size": 5},
+				"required_fields": []string{"base_info.employee_id", "base_info.name"},
+			}, token); apiErr == nil {
+				data, _ := resp["data"].(map[string]any)
+				emps, _ := data["employees"].([]any)
+				for _, raw := range emps {
+					m, _ := raw.(map[string]any)
+					base, _ := m["base_info"].(map[string]any)
+					id, _ := base["employee_id"].(string)
+					nameObj, _ := base["name"].(map[string]any)
+					nameInner, _ := nameObj["name"].(map[string]any)
+					nm, _ := nameInner["default_value"].(string)
+					if strings.HasPrefix(id, "ou_") && strings.EqualFold(strings.TrimSpace(nm), baseName) {
+						matchedUID = id
+						break
+					}
+				}
+			}
+		}
+
+		if matchedUID != "" {
+			nm := nameMap[matchedUID]
+			if nm == "" {
+				nm = baseName
+			}
+			av := avatarMap[matchedUID]
+			if av == "" {
+				av = it.Avatar
+			}
+			results = append(results, ResolvedP2PContact{
+				ChatID:     it.ChatID,
+				OpenID:     matchedUID,
+				Kind:       "user",
+				Name:       nm,
+				Nickname:   nickMap[matchedUID],
+				Avatar:     av,
+				Department: pathMap[matchedUID],
+				IsExternal: false,
+			})
+			continue
+		}
+
+		// 5) 未命中内部同事：若明确是单聊或携带 userType 则为外部联系人，否则视为飞书群聊
+		if hint == "p2p" || it.HasUserType {
+			results = append(results, ResolvedP2PContact{
+				ChatID:     it.ChatID,
+				OpenID:     "",
+				Kind:       "external",
+				Name:       rawName,
+				Avatar:     it.Avatar,
+				Department: "外部联系人",
+				IsExternal: true,
+			})
+		} else {
+			results = append(results, ResolvedP2PContact{
+				ChatID:     it.ChatID,
+				OpenID:     "",
+				Kind:       "chat",
+				Name:       rawName,
+				Avatar:     it.Avatar,
+				Department: "飞书群聊（整群受邀）",
+				IsExternal: false,
+			})
+		}
+	}
+	return results
 }

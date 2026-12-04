@@ -40,6 +40,7 @@ import {
   WeightMatrixConfig,
 } from '../services/api';
 import { AIAgentsCenter } from './AIAgentsCenter';
+import { AgentMemoryCenter } from './AgentMemoryCenter';
 import {
   PipelineDemoNodeState,
   PipelineDemoTrace,
@@ -151,7 +152,7 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
   onRefreshData,
   onToast,
 }) => {
-  const [subTab, setSubTab] = useState<'sandbox' | 'agents' | 'overview' | 'rules' | 'appeals'>('sandbox');
+  const [subTab, setSubTab] = useState<'sandbox' | 'agents' | 'memory' | 'overview' | 'rules' | 'appeals'>('sandbox');
   const [aiProviders, setAiProviders] = useState<ModelProvider[]>([]);
   const [agentBindings, setAgentBindings] = useState<AgentBindingsConfig | null>(null);
   const [trainingSamples, setTrainingSamples] = useState<AgentTrainingSample[]>([]);
@@ -177,7 +178,7 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
   }, [loadAIAgentsData]);
 
   useEffect(() => {
-    if (subTab === 'agents') {
+    if (subTab === 'agents' || subTab === 'memory') {
       void loadAIAgentsData();
     }
   }, [subTab, loadAIAgentsData]);
@@ -1385,6 +1386,15 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
           </span>
         </button>
         <button
+          className={`tab-btn ${subTab === 'memory' ? 'active' : ''}`}
+          onClick={() => setSubTab('memory')}
+        >
+          <Sparkles size={15} /> Agent 记忆中心
+          <span className="tag tag-blue" style={{ marginLeft: 6, fontSize: 11 }}>
+            语义召回 + 归档
+          </span>
+        </button>
+        <button
           className={`tab-btn ${subTab === 'overview' ? 'active' : ''}`}
           onClick={() => setSubTab('overview')}
         >
@@ -1406,6 +1416,15 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
           )}
         </button>
       </div>
+
+      {/* Tab 1.6：Agent 记忆中心（Magpie 范式 + OpenSearch 全文语义归档 + AI 三态门控） */}
+      {subTab === 'memory' && (
+        <AgentMemoryCenter
+          canEdit={canEditRules}
+          providers={aiProviders}
+          onToast={onToast}
+        />
+      )}
 
       {/* Tab 1.5：模型供应商（OpenAI 格式）+ 4 Agent 自由换模 + 企业标杆/错题本训练中心 */}
       {subTab === 'agents' && (
@@ -2081,18 +2100,20 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
                   </div>
                 </div>
                 <div className="card kpi-card">
-                  <div className="kpi-label">A/B 双引擎评级一致率（DeepSeek vs Hermes）</div>
-                  <div className="kpi-value">
-                    {metrics.abPairedCount > 0
-                      ? `${(metrics.abGradeAgreeRate * 100).toFixed(1)}%`
-                      : '—'}
+                  <div className="kpi-label">今日质检估算费用（主检 + 三裁判）</div>
+                  <div className="kpi-value" style={{ color: '#d97706' }}>
+                    ¥
+                    {(metrics.todayCostCny ?? 0) > 0 && (metrics.todayCostCny ?? 0) < 0.01
+                      ? (metrics.todayCostCny ?? 0).toFixed(4)
+                      : (metrics.todayCostCny ?? 0).toFixed(2)}
                   </div>
                   <div className="kpi-trend">
-                    已对照 {metrics.abPairedCount} 场 · 平均分差 {metrics.abAvgDiff.toFixed(1)} 分
+                    累计 ¥{(metrics.totalCostCny ?? 0).toFixed(2)} · 单场均摊 ¥
+                    {(metrics.avgCostPerMeetingCny ?? 0).toFixed(2)}/场
                   </div>
                 </div>
                 <div className="card kpi-card">
-                  <div className="kpi-label">今日 Token 预算水位（A+B 合计）</div>
+                  <div className="kpi-label">今日 Token 预算水位（主检 + 三裁判）</div>
                   <div
                     className="kpi-value"
                     style={{
@@ -2133,10 +2154,55 @@ export const QCGovernanceView: React.FC<QCGovernanceViewProps> = ({
                     <span style={{ fontWeight: 600 }}>{metrics.tokenBudgetPct.toFixed(1)}%</span>
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 10, lineHeight: '20px' }}>
-                    • 今日已建会议 <strong>{metrics.todayMeetings}</strong> 场，累计入库{' '}
-                    <strong>{metrics.totalMeetings}</strong> 场，失败 <strong>{metrics.failedCount}</strong> 场。
+                    • 今日输入 <strong>{(metrics.todayInputTokens ?? 0).toLocaleString()}</strong> / 输出{' '}
+                    <strong>{(metrics.todayOutputTokens ?? 0).toLocaleString()}</strong> tokens，已建会议{' '}
+                    <strong>{metrics.todayMeetings}</strong> 场，累计入库 <strong>{metrics.totalMeetings}</strong> 场，失败{' '}
+                    <strong>{metrics.failedCount}</strong> 场。
                     <br />• 达到日预算 80%（400k tokens）触发告警，达 100% 自动降级为低峰批处理。
                   </div>
+                  {metrics.costByModel && metrics.costByModel.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 10,
+                        borderTop: '1px dashed var(--border)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: 'var(--text-1)', marginBottom: 6 }}>
+                        按模型费用明细（参考单价估算 · 实际账单以阿里云百炼第二个 Key 为准）
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {metrics.costByModel.map((m) => (
+                          <div
+                            key={m.modelName}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              padding: '4px 8px',
+                              borderRadius: 6,
+                              background: '#f8fafc',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span style={{ fontFamily: 'monospace', fontWeight: 600, color: 'var(--text-1)' }}>
+                              {m.modelName}
+                            </span>
+                            <span style={{ color: 'var(--text-3)' }}>
+                              {m.calls} 次 · 入 {(m.totalInputTokens / 1000).toFixed(1)}k / 出{' '}
+                              {(m.totalOutputTokens / 1000).toFixed(1)}k · 参考 ¥{m.inputPricePer1M}/¥
+                              {m.outputPricePer1M}每M
+                            </span>
+                            <span style={{ fontWeight: 600, color: '#d97706' }}>
+                              今日 ¥{m.todayCostCny.toFixed(2)} / 累计 ¥{m.totalCostCny.toFixed(2)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="card card-pad">

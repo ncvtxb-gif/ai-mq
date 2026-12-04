@@ -110,6 +110,8 @@ spec:
                   fieldPath: metadata.name
             - name: REDIS_ADDR
               value: redis:6379
+            - name: OPENSEARCH_URL
+              value: http://opensearch-archive:9200
             - name: AI_ENGINE_URL
               value: http://meeting-elf-ai:8000
             # 三裁判民主投票团（3 × DeepSeek-v4.1-flash 多视角独立席位）
@@ -216,6 +218,8 @@ spec:
               value: "10"
             - name: REDIS_ADDR
               value: redis:6379
+            - name: OPENSEARCH_URL
+              value: http://opensearch-archive:9200
             - name: AI_ENGINE_URL
               value: http://meeting-elf-ai:8000
             # 三裁判民主投票团（3 × DeepSeek-v4.1-flash 多视角独立席位）

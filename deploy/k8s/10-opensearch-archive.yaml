@@ -1,0 +1,113 @@
+# 会议精灵 · 独立 OpenSearch 归档与语义混合检索集群（单节点轻量高可靠部署）
+# 职责：专扛「每日 ~60 场会议全文归档 + k-NN 向量与中文倒排混合检索」，与业务 PostgreSQL 17 物理隔离。
+# 资源调优要点：
+#   - 总内存 4–6Gi，JVM Heap 仅分 2Gi（约 35%），其余 ~4Gi 全部留给 Linux 堆外内存（Faiss/Lucene HNSW 向量图 + OS Page Cache）
+#   - 存储 50Gi rook-ceph-block，支撑 3–5 年百万级会议全文切片
+#   - 安全：仅集群内部 ClusterIP 访问（不暴露公网 NodePort），默认关闭 TLS 认证插件以简化内网微服务接入（如需启用密码鉴权，可移除 DISABLE_SECURITY_PLUGIN 并通过 OPENSEARCH_USERNAME / OPENSEARCH_PASSWORD 注入）
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opensearch-archive-data
+  namespace: meeting-elf
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rook-ceph-block
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opensearch-archive
+  namespace: meeting-elf
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opensearch-archive
+  template:
+    metadata:
+      labels:
+        app: opensearch-archive
+    spec:
+      initContainers:
+        - name: fix-permissions
+          image: docker.io/library/busybox:1.36
+          command: ["sh", "-c", "chown -R 1000:1000 /usr/share/opensearch/data && chmod 755 /usr/share/opensearch/data"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/opensearch/data
+      containers:
+        - name: opensearch
+          image: docker.io/opensearchproject/opensearch:2.18.0
+          ports:
+            - name: http
+              containerPort: 9200
+            - name: transport
+              containerPort: 9300
+          env:
+            - name: discovery.type
+              value: single-node
+            - name: cluster.name
+              value: meeting-elf-archive
+            - name: node.name
+              value: opensearch-archive-0
+            - name: OPENSEARCH_JAVA_OPTS
+              value: "-Xms2g -Xmx2g"
+            - name: DISABLE_SECURITY_PLUGIN
+              value: "true"
+            - name: DISABLE_INSTALL_DEMO_CONFIG
+              value: "true"
+            - name: knn.memory.circuit_breaker.limit
+              value: "50%"
+            - name: bootstrap.memory_lock
+              value: "false"
+            - name: TZ
+              value: Asia/Shanghai
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/opensearch/data
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 45
+            periodSeconds: 20
+            timeoutSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: opensearch-archive-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch-archive
+  namespace: meeting-elf
+spec:
+  selector:
+    app: opensearch-archive
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200

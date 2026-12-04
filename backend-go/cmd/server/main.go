@@ -81,6 +81,9 @@ func main() {
 		<-ctx.Done()
 		return
 	}
+	if cfg.Mode == "api" && qcWorker.Memory() != nil {
+		qcWorker.Memory().StartBackground(ctx)
+	}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -357,16 +360,23 @@ func main() {
 		for id, name := range cfg.BookingPeople {
 			quick = append(quick, map[string]string{"id": id, "name": name})
 		}
+		topDept, topDepts := fsClient.GetUserTopDepartment(c.Request.Context(), sess.OpenID)
+		selfProf := fsClient.GetUserProfile(c.Request.Context(), sess.OpenID)
 		c.JSON(http.StatusOK, gin.H{
-			"ready":         true,
-			"authenticated": true,
-			"account":       sess.Name,
-			"selfId":        sess.OpenID,
-			"role":          sess.Role,
-			"department":    sess.Department,
-			"csrf":          sess.CSRF,
-			"feishuReady":   cfg.FeishuReady(),
-			"quickContacts": quick,
+			"ready":          true,
+			"authenticated":  true,
+			"account":        sess.Name,
+			"selfId":         sess.OpenID,
+			"avatar":         selfProf.Avatar,
+			"nickname":       selfProf.Nickname,
+			"deptPath":       selfProf.Department,
+			"role":           sess.Role,
+			"department":     sess.Department,
+			"topDepartment":  topDept,
+			"topDepartments": topDepts,
+			"csrf":           sess.CSRF,
+			"feishuReady":    cfg.FeishuReady(),
+			"quickContacts":  quick,
 		})
 	})
 
@@ -494,10 +504,12 @@ func main() {
 
 	// 1. 飞书真实会议室目录与忙闲时间轴
 	api.GET("/rooms", func(c *gin.Context) {
-		if getSession(c) == nil {
+		sess := getSession(c)
+		if sess == nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
 			return
 		}
+		isGovAdmin := sess.Role == "governance_admin"
 		shanghai := time.FixedZone("Asia/Shanghai", 8*3600)
 		dayStr := c.DefaultQuery("date", time.Now().In(shanghai).Format("2006-01-02"))
 		day, err := time.ParseInLocation("2006-01-02", dayStr, shanghai)
@@ -533,23 +545,59 @@ func main() {
 
 		forceRefresh := c.Query("force") == "true"
 		busyDetailsMap, _ := fsClient.GetDayBusyDetailsCached(c.Request.Context(), dayStr, activeIDs, day.Unix(), day.Add(24*time.Hour).Unix(), forceRefresh)
-		for i := range roomList {
-			if details, ok := busyDetailsMap[roomList[i].ID]; ok {
-				roomList[i].BusyDetails = details
-				pairs := make([][2]int64, 0, len(details))
-				for _, d := range details {
-					pairs = append(pairs, [2]int64{d.Start, d.End})
+
+		// 若部分飞书同步日程未从通讯录解析到部门，尝试用本地 system_users 表兜底补全
+		var missingDeptIDs []string
+		seenMissing := map[string]bool{}
+		for _, slots := range busyDetailsMap {
+			for _, sl := range slots {
+				if sl.Department == "" && sl.OrganizerID != "" && !seenMissing[sl.OrganizerID] {
+					seenMissing[sl.OrganizerID] = true
+					missingDeptIDs = append(missingDeptIDs, sl.OrganizerID)
 				}
-				roomList[i].Busy = pairs
-			} else {
-				roomList[i].Busy = [][2]int64{}
-				roomList[i].BusyDetails = []feishu.BusySlot{}
+			}
+		}
+		if len(missingDeptIDs) > 0 {
+			uRows, uErr := store.Pool.Query(c.Request.Context(),
+				`SELECT open_id, department FROM system_users WHERE open_id = ANY($1) AND department <> '' AND department <> '默认部门'`,
+				missingDeptIDs,
+			)
+			if uErr == nil && uRows != nil {
+				localDept := map[string]string{}
+				for uRows.Next() {
+					var oid, dept string
+					if uRows.Scan(&oid, &dept) == nil && dept != "" {
+						localDept[oid] = dept
+					}
+				}
+				uRows.Close()
+				if len(localDept) > 0 {
+					for rid, slots := range busyDetailsMap {
+						for idx := range slots {
+							if slots[idx].Department == "" {
+								if dept := localDept[slots[idx].OrganizerID]; dept != "" {
+									slots[idx].Department = dept
+								}
+							}
+						}
+						busyDetailsMap[rid] = slots
+					}
+				}
 			}
 		}
 
-		// 同时返回当日会议精灵本地预约元数据（含主题、发起人、敏感隐藏）
+		// 同时返回当日会议精灵本地预约元数据（含主题、发起人、头像、敏感与普通用户隐私脱敏）
+		avatarByID, nickByID, idByName := fsClient.LookupOrgUserProfiles(c.Request.Context())
+
+		type myLocalKey struct {
+			roomID string
+			start  int64
+		}
+		myLocalKeys := []myLocalKey{}
+
 		rows, _ := store.Pool.Query(c.Request.Context(), `
-			SELECT id, COALESCE(room_id,''), title, topic_label, organizer_name, stat_dept_name,
+			SELECT id, COALESCE(room_id,''), title, topic_label, organizer_name, COALESCE(organizer_open_id,''),
+			       COALESCE(attendee_open_ids, ARRAY[]::TEXT[]), stat_dept_name,
 			       EXTRACT(EPOCH FROM planned_start_at)::bigint, EXTRACT(EPOCH FROM planned_end_at)::bigint,
 			       is_manual_sensitive, status, COALESCE(meeting_no,'')
 			FROM meetings
@@ -560,19 +608,90 @@ func main() {
 			defer rows.Close()
 			for rows.Next() {
 				var id, st, et int64
-				var rid, title, topic, org, dept, status, mno string
+				var rid, title, topic, org, orgOpenID, dept, status, mno string
+				var attOpenIDs []string
 				var sens bool
-				if rows.Scan(&id, &rid, &title, &topic, &org, &dept, &st, &et, &sens, &status, &mno) == nil {
+				if rows.Scan(&id, &rid, &title, &topic, &org, &orgOpenID, &attOpenIDs, &dept, &st, &et, &sens, &status, &mno) == nil {
+					if orgOpenID == "" && org != "" {
+						orgOpenID = idByName[strings.TrimSpace(org)]
+					}
+					isMine := (orgOpenID != "" && sess.OpenID != "" && orgOpenID == sess.OpenID) ||
+						(org != "" && sess.Name != "" && strings.EqualFold(strings.TrimSpace(org), strings.TrimSpace(sess.Name)))
+					if !isMine && sess.OpenID != "" {
+						for _, aid := range attOpenIDs {
+							if aid == sess.OpenID {
+								isMine = true
+								break
+							}
+						}
+					}
+					if isMine && rid != "" {
+						myLocalKeys = append(myLocalKeys, myLocalKey{roomID: rid, start: st})
+					}
 					displayTitle := title
+					displayTopic := topic
+					displayMno := mno
 					if sens {
 						displayTitle = "已预订（隐私保护）"
+						displayTopic = ""
+						if !isGovAdmin && !isMine {
+							displayMno = ""
+						}
+					} else if !isGovAdmin && !isMine {
+						displayTitle = "已预定"
+						displayTopic = ""
+						displayMno = ""
 					}
 					localBookings = append(localBookings, map[string]any{
-						"id": id, "roomId": rid, "title": displayTitle, "topicLabel": topic,
-						"organizer": org, "department": dept, "start": st, "end": et,
-						"isSensitive": sens, "status": status, "meetingNo": mno,
+						"id": id, "roomId": rid, "title": displayTitle, "topicLabel": displayTopic,
+						"organizer": org, "organizerId": orgOpenID,
+						"organizerAvatar": avatarByID[orgOpenID], "organizerNick": nickByID[orgOpenID],
+						"department": dept, "start": st, "end": et,
+						"isSensitive": sens, "isMine": isMine, "status": status, "meetingNo": displayMno,
 					})
 				}
+			}
+		}
+
+		// 为飞书会议室忙闲详情补齐预定者头像/昵称/isMine，并对非管理员执行严格隐私脱敏（仅本人会议展示真实标题）
+		for i := range roomList {
+			if details, ok := busyDetailsMap[roomList[i].ID]; ok {
+				cloned := make([]feishu.BusySlot, len(details))
+				pairs := make([][2]int64, 0, len(details))
+				for idx, d := range details {
+					oid := strings.TrimSpace(d.OrganizerID)
+					if oid == "" && strings.TrimSpace(d.Organizer) != "" {
+						oid = idByName[strings.TrimSpace(d.Organizer)]
+					}
+					d.OrganizerID = oid
+					if oid != "" {
+						d.OrganizerAvatar = avatarByID[oid]
+						d.OrganizerNick = nickByID[oid]
+					}
+					isMine := (oid != "" && sess.OpenID != "" && oid == sess.OpenID) ||
+						(d.Organizer != "" && sess.Name != "" && strings.EqualFold(strings.TrimSpace(d.Organizer), strings.TrimSpace(sess.Name)))
+					if !isMine {
+						for _, mk := range myLocalKeys {
+							if mk.roomID == roomList[i].ID && (mk.start-d.Start > -300 && mk.start-d.Start < 300) {
+								isMine = true
+								break
+							}
+						}
+					}
+					d.IsMine = isMine
+					if !isGovAdmin && !isMine {
+						d.Title = "已预定"
+						d.MeetingNo = ""
+						d.MeetingURL = ""
+					}
+					cloned[idx] = d
+					pairs = append(pairs, [2]int64{d.Start, d.End})
+				}
+				roomList[i].BusyDetails = cloned
+				roomList[i].Busy = pairs
+			} else {
+				roomList[i].Busy = [][2]int64{}
+				roomList[i].BusyDetails = []feishu.BusySlot{}
 			}
 		}
 
@@ -587,6 +706,107 @@ func main() {
 		})
 	})
 
+	// 管理端点击会议查看飞书 VC 实时/历史详情（参会人、实际时长、录制/妙记与会议室元数据）
+	api.GET("/meetings/vc-detail", func(c *gin.Context) {
+		sess := getSession(c)
+		if sess == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录"})
+			return
+		}
+		if sess.Role != "governance_admin" && sess.Role != "dept_head" && sess.Role != "executive" && sess.Role != "ops" {
+			c.JSON(http.StatusForbidden, gin.H{"message": "无权查看管理端会议详情"})
+			return
+		}
+		meetingNo := strings.TrimSpace(c.Query("meeting_no"))
+		dateStr := strings.TrimSpace(c.Query("date"))
+		roomID := strings.TrimSpace(c.Query("room_id"))
+		shanghai := time.FixedZone("Asia/Shanghai", 8*3600)
+		if dateStr == "" {
+			dateStr = time.Now().In(shanghai).Format("2006-01-02")
+		}
+		day, err := time.ParseInLocation("2006-01-02", dateStr, shanghai)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "日期格式须为 YYYY-MM-DD"})
+			return
+		}
+
+		var roomMeta map[string]any
+		if roomID != "" {
+			if _, roomMap, rErr := fsClient.RoomDirectory(c.Request.Context()); rErr == nil {
+				if rm, ok := roomMap[roomID]; ok {
+					roomMeta = map[string]any{
+						"id":       rm.ID,
+						"name":     rm.Name,
+						"campus":   rm.Building,
+						"floor":    rm.Floor,
+						"capacity": rm.Capacity,
+						"devices":  rm.Equipment,
+					}
+				}
+			}
+		}
+
+		// 查询会议精灵本地预约补充信息（若为本平台预约）
+		var localMeta map[string]any
+		if meetingNo != "" {
+			var topicLabel, desc, orgName, deptName string
+			var enableMin, isSens bool
+			var invitedCnt int
+			if qErr := store.Pool.QueryRow(c.Request.Context(), `
+				SELECT COALESCE(topic_label,''), COALESCE(description,''), COALESCE(organizer_name,''),
+				       COALESCE(stat_dept_name,''), enable_minutes, is_manual_sensitive, human_invited_count
+				FROM meetings
+				WHERE meeting_no = $1 AND planned_start_at >= $2 AND planned_start_at < $3 AND status <> '已取消'
+				ORDER BY id DESC LIMIT 1
+			`, meetingNo, day.Add(-2*time.Hour), day.Add(26*time.Hour)).Scan(
+				&topicLabel, &desc, &orgName, &deptName, &enableMin, &isSens, &invitedCnt,
+			); qErr == nil {
+				localMeta = map[string]any{
+					"topicLabel":    topicLabel,
+					"description":   desc,
+					"organizer":     orgName,
+					"department":    deptName,
+					"enableMinutes": enableMin,
+					"isSensitive":   isSens,
+					"invitedCount":  invitedCnt,
+				}
+			}
+		}
+
+		sessions := []feishu.VCSessionDetail{}
+		vcErrMsg := ""
+		if meetingNo != "" && fsClient != nil {
+			list, vErr := fsClient.GetVCMeetingLiveDetail(
+				c.Request.Context(),
+				meetingNo,
+				day.Add(-2*time.Hour).Unix(),
+				day.Add(26*time.Hour).Unix(),
+			)
+			if vErr != nil {
+				vcErrMsg = vErr.Error()
+			} else {
+				// 妙记链接仅归口管理员与部门负责人可见
+				allowRecURL := sess.Role == "governance_admin" || sess.Role == "dept_head"
+				for i := range list {
+					if !allowRecURL {
+						list[i].RecordingURL = ""
+					}
+				}
+				sessions = list
+			}
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"meetingNo": meetingNo,
+			"date":      dateStr,
+			"found":     len(sessions) > 0,
+			"sessions":  sessions,
+			"roomMeta":  roomMeta,
+			"localMeta": localMeta,
+			"vcError":   vcErrMsg,
+		})
+	})
+
 	// 2. 历史「关联事项」联想补全
 	api.GET("/topics/suggest", func(c *gin.Context) {
 		items, err := store.SuggestTopics(c.Request.Context(), c.Query("q"))
@@ -597,14 +817,106 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"items": items})
 	})
 
-	// 3. 联系人搜索 & 全公司组织架构部门树选人
+	// 3. 联系人与部门综合搜索（含飞书头像、昵称、完整部门路径）+ 参会人忙闲冲突查询
 	api.GET("/contacts/search", func(c *gin.Context) {
 		if getSession(c) == nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
 			return
 		}
-		list, _ := fsClient.SearchContacts(c.Request.Context(), c.Query("q"))
-		c.JSON(http.StatusOK, gin.H{"people": list})
+		people, depts, _ := fsClient.SearchContactsAndDepts(c.Request.Context(), c.Query("q"))
+		c.JSON(http.StatusOK, gin.H{"people": people, "departments": depts})
+	})
+
+	api.POST("/contacts/freebusy", func(c *gin.Context) {
+		if getSession(c) == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
+			return
+		}
+		var req struct {
+			UserIDs   []string `json:"userIds"`
+			Date      string   `json:"date"`
+			StartUnix int64    `json:"startUnix"`
+			EndUnix   int64    `json:"endUnix"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请求参数错误"})
+			return
+		}
+		statusMap := fsClient.GetUsersFreeBusy(c.Request.Context(), req.UserIDs, req.Date, req.StartUnix, req.EndUnix)
+		c.JSON(http.StatusOK, gin.H{"status": statusMap})
+	})
+
+	// 3.1 飞书网页应用 JS-SDK 鉴权签名（供端内唤起 tt.chooseContact / tt.chooseChat）
+	api.GET("/feishu/jsapi-config", func(c *gin.Context) {
+		if getSession(c) == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
+			return
+		}
+		rawURL := strings.TrimSpace(c.Query("url"))
+		if rawURL == "" {
+			rawURL = strings.TrimSpace(c.Request.Referer())
+		}
+		if rawURL == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "缺少页面 URL 参数"})
+			return
+		}
+		signed, err := fsClient.SignJSAPI(c.Request.Context(), rawURL)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"message": "获取飞书 JSAPI 签名失败: " + err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, signed)
+	})
+
+	// 3.2 按部门 open_department_id 批量解析成员（供飞书原生 chooseContact 选部门后展开成员与头像）
+	api.POST("/contacts/resolve-departments", func(c *gin.Context) {
+		if getSession(c) == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
+			return
+		}
+		var req struct {
+			DepartmentIDs []string `json:"departmentIds"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请求参数错误"})
+			return
+		}
+		people := fsClient.ResolveDepartmentMembers(c.Request.Context(), req.DepartmentIDs)
+		c.JSON(http.StatusOK, gin.H{"people": people})
+	})
+
+	// 3.3 将飞书原生 chooseChat 选中的条目解析为同事 open_id / 群聊 / 外部联系人，并顺带一次批量查出当日忙闲 slots（省去二次往返）
+	api.POST("/contacts/resolve-p2p", func(c *gin.Context) {
+		sess := getSession(c)
+		if sess == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"message": "请先登录飞书"})
+			return
+		}
+		var req struct {
+			Items []feishu.P2PResolveItem `json:"items"`
+			Date  string                  `json:"date"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请求参数错误"})
+			return
+		}
+		resolved := fsClient.ResolveP2PChats(c.Request.Context(), sess.OpenID, req.Items)
+		daySlots := map[string][][2]int64{}
+		if strings.TrimSpace(req.Date) != "" {
+			uids := make([]string, 0, len(resolved))
+			for _, r := range resolved {
+				if r.Kind == "user" && strings.HasPrefix(r.OpenID, "ou_") {
+					uids = append(uids, r.OpenID)
+				}
+			}
+			if len(uids) > 0 {
+				fb := fsClient.GetUsersFreeBusy(c.Request.Context(), uids, req.Date, 0, 0)
+				for uid, st := range fb {
+					daySlots[uid] = st.Slots
+				}
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"items": resolved, "daySlots": daySlots})
 	})
 
 	api.GET("/org/tree", func(c *gin.Context) {
@@ -675,6 +987,7 @@ func main() {
 			Campus              string   `json:"campus"`
 			Location            string   `json:"location"`
 			AttendeeIDs         []string `json:"attendeeIds"`
+			AttendeeChatIDs     []string `json:"attendeeChatIds"`
 			AttendeeAbility     string   `json:"attendeeAbility"`
 			AllowAttendeesStart *bool    `json:"allowAttendeesStart"`
 			AttendeeCount       int      `json:"attendeeCount"`
@@ -709,7 +1022,14 @@ func main() {
 			return
 		}
 		if req.StatDeptName == "" {
-			req.StatDeptName = "产研中心"
+			topDept, _ := fsClient.GetUserTopDepartment(c.Request.Context(), sess.OpenID)
+			if topDept != "" {
+				req.StatDeptName = topDept
+			} else if sess.Department != "" && sess.Department != "默认部门" {
+				req.StatDeptName = sess.Department
+			} else {
+				req.StatDeptName = "未分配部门"
+			}
 		}
 
 		// 分布式占座锁
@@ -737,6 +1057,7 @@ func main() {
 				IsAllDay:            req.IsAllDay,
 				Recurrence:          req.Recurrence,
 				AttendeeIDs:         req.AttendeeIDs,
+				AttendeeChatIDs:     req.AttendeeChatIDs,
 				AttendeeAbility:     req.AttendeeAbility,
 				AllowAttendeesStart: allowStart,
 				RoomID:              req.RoomID,
@@ -1249,17 +1570,131 @@ func main() {
 			&todayPromptTok, &todayCompTok, &totalPromptTok, &totalCompTok,
 		)
 
-		// 也把 B 组（Hermes）的今日 Token 计入总消耗
-		var todayAbTok, totalAbTok int64
+		// 统计三裁判及历史 A/B 对照的 Token 消耗（排除 primary 归档记录避免与 qc_records 重复计费）
+		var todayAbPromptTok, todayAbCompTok, totalAbPromptTok, totalAbCompTok int64
 		_ = store.Pool.QueryRow(ctx, `
 			SELECT
-				COALESCE(SUM(prompt_tokens + completion_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
-				COALESCE(SUM(prompt_tokens + completion_tokens), 0),
+				COALESCE(SUM(prompt_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+				COALESCE(SUM(completion_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+				COALESCE(SUM(prompt_tokens), 0),
+				COALESCE(SUM(completion_tokens), 0),
 				COUNT(*) FILTER (WHERE status = 'EVALUATED' AND total_score IS NOT NULL AND baseline_total IS NOT NULL),
 				COALESCE(AVG(CASE WHEN grade = baseline_grade THEN 1.0 ELSE 0.0 END) FILTER (WHERE status = 'EVALUATED' AND grade IS NOT NULL AND baseline_grade IS NOT NULL), 0),
 				COALESCE(AVG(ABS(total_score - baseline_total)) FILTER (WHERE status = 'EVALUATED' AND total_score IS NOT NULL AND baseline_total IS NOT NULL), 0)
 			FROM qc_ab_runs
-		`).Scan(&todayAbTok, &totalAbTok, &abPairedCount, &abGradeAgreeRate, &abAvgDiff)
+			WHERE ab_group <> 'primary'
+		`).Scan(&todayAbPromptTok, &todayAbCompTok, &totalAbPromptTok, &totalAbCompTok, &abPairedCount, &abGradeAgreeRate, &abAvgDiff)
+
+		// 按模型粒度真实聚合输入/输出 Token 并核算估算费用（人民币 ¥ / 百万 Token 参考单价）
+		modelPriceCNY := func(modelName string) (inPer1M, outPer1M float64) {
+			m := strings.ToLower(strings.TrimSpace(modelName))
+			switch {
+			case strings.Contains(m, "qwen4-max"), strings.Contains(m, "qwen-max"), strings.Contains(m, "qwen3.8-max"):
+				return 2.5, 10.0
+			case strings.Contains(m, "qwen3.8-flash"), strings.Contains(m, "qwen-flash"), strings.Contains(m, "qwen-turbo"):
+				return 0.15, 1.5
+			case strings.Contains(m, "deepseek") && strings.Contains(m, "flash"):
+				return 1.0, 3.0
+			case strings.Contains(m, "deepseek"):
+				return 2.0, 8.0
+			case strings.Contains(m, "kimi"):
+				return 4.0, 16.0
+			default:
+				return 2.0, 6.0
+			}
+		}
+
+		type modelUsageAgg struct {
+			ModelName        string  `json:"modelName"`
+			Calls            int     `json:"calls"`
+			TodayInputTok    int64   `json:"todayInputTokens"`
+			TodayOutputTok   int64   `json:"todayOutputTokens"`
+			TotalInputTok    int64   `json:"totalInputTokens"`
+			TotalOutputTok   int64   `json:"totalOutputTokens"`
+			InputPricePer1M  float64 `json:"inputPricePer1M"`
+			OutputPricePer1M float64 `json:"outputPricePer1M"`
+			TodayCostCNY     float64 `json:"todayCostCny"`
+			TotalCostCNY     float64 `json:"totalCostCny"`
+		}
+		modelMap := map[string]*modelUsageAgg{}
+		addModelRow := func(mName string, calls int, tIn, tOut, allIn, allOut int64) {
+			mName = strings.TrimSpace(mName)
+			if mName == "" || strings.EqualFold(mName, "error") || (allIn == 0 && allOut == 0) {
+				return
+			}
+			agg, ok := modelMap[mName]
+			if !ok {
+				inP, outP := modelPriceCNY(mName)
+				agg = &modelUsageAgg{
+					ModelName:        mName,
+					InputPricePer1M:  inP,
+					OutputPricePer1M: outP,
+				}
+				modelMap[mName] = agg
+			}
+			agg.Calls += calls
+			agg.TodayInputTok += tIn
+			agg.TodayOutputTok += tOut
+			agg.TotalInputTok += allIn
+			agg.TotalOutputTok += allOut
+		}
+		if mRows, mErr := store.Pool.Query(ctx, `
+			SELECT COALESCE(model_name, ''), COUNT(*),
+			       COALESCE(SUM(prompt_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+			       COALESCE(SUM(completion_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+			       COALESCE(SUM(prompt_tokens), 0),
+			       COALESCE(SUM(completion_tokens), 0)
+			FROM qc_records
+			WHERE is_latest = TRUE
+			GROUP BY COALESCE(model_name, '')
+		`); mErr == nil && mRows != nil {
+			for mRows.Next() {
+				var mn string
+				var cnt int
+				var tIn, tOut, aIn, aOut int64
+				if mRows.Scan(&mn, &cnt, &tIn, &tOut, &aIn, &aOut) == nil {
+					addModelRow(mn, cnt, tIn, tOut, aIn, aOut)
+				}
+			}
+			mRows.Close()
+		}
+		if abMRows, abMErr := store.Pool.Query(ctx, `
+			SELECT COALESCE(model_name, ''), COUNT(*),
+			       COALESCE(SUM(prompt_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+			       COALESCE(SUM(completion_tokens) FILTER (WHERE created_at AT TIME ZONE 'Asia/Shanghai' >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Shanghai')), 0),
+			       COALESCE(SUM(prompt_tokens), 0),
+			       COALESCE(SUM(completion_tokens), 0)
+			FROM qc_ab_runs
+			WHERE ab_group <> 'primary'
+			GROUP BY COALESCE(model_name, '')
+		`); abMErr == nil && abMRows != nil {
+			for abMRows.Next() {
+				var mn string
+				var cnt int
+				var tIn, tOut, aIn, aOut int64
+				if abMRows.Scan(&mn, &cnt, &tIn, &tOut, &aIn, &aOut) == nil {
+					addModelRow(mn, cnt, tIn, tOut, aIn, aOut)
+				}
+			}
+			abMRows.Close()
+		}
+
+		costByModel := make([]modelUsageAgg, 0, len(modelMap))
+		var todayCostCNY, totalCostCNY float64
+		for _, agg := range modelMap {
+			agg.TodayCostCNY = (float64(agg.TodayInputTok)*agg.InputPricePer1M + float64(agg.TodayOutputTok)*agg.OutputPricePer1M) / 1_000_000.0
+			agg.TotalCostCNY = (float64(agg.TotalInputTok)*agg.InputPricePer1M + float64(agg.TotalOutputTok)*agg.OutputPricePer1M) / 1_000_000.0
+			todayCostCNY += agg.TodayCostCNY
+			totalCostCNY += agg.TotalCostCNY
+			costByModel = append(costByModel, *agg)
+		}
+		sort.Slice(costByModel, func(i, j int) bool {
+			return costByModel[i].TotalCostCNY > costByModel[j].TotalCostCNY
+		})
+		avgCostPerMeetingCNY := 0.0
+		if evaluatedCount > 0 {
+			avgCostPerMeetingCNY = totalCostCNY / float64(evaluatedCount)
+		}
 
 		_ = store.Pool.QueryRow(ctx, `
 			SELECT COUNT(*),
@@ -1325,8 +1760,12 @@ func main() {
 		if processed > 0 {
 			coverageRate = float64(evaluatedCount+insufficientCount) / float64(processed)
 		}
-		todayTokens := todayPromptTok + todayCompTok + todayAbTok
-		totalTokens := totalPromptTok + totalCompTok + totalAbTok
+		todayInputTokens := todayPromptTok + todayAbPromptTok
+		todayOutputTokens := todayCompTok + todayAbCompTok
+		totalInputTokens := totalPromptTok + totalAbPromptTok
+		totalOutputTokens := totalCompTok + totalAbCompTok
+		todayTokens := todayInputTokens + todayOutputTokens
+		totalTokens := totalInputTokens + totalOutputTokens
 		tokenBudgetPct := float64(todayTokens) / float64(dailyTokenBudget) * 100
 		if tokenBudgetPct > 100 {
 			tokenBudgetPct = 100
@@ -1348,6 +1787,14 @@ func main() {
 			"totalDoubtfulDims":    totalDoubtfulDims,
 			"todayTokens":          todayTokens,
 			"totalTokens":          totalTokens,
+			"todayInputTokens":     todayInputTokens,
+			"todayOutputTokens":    todayOutputTokens,
+			"totalInputTokens":     totalInputTokens,
+			"totalOutputTokens":    totalOutputTokens,
+			"todayCostCny":         todayCostCNY,
+			"totalCostCny":         totalCostCNY,
+			"avgCostPerMeetingCny": avgCostPerMeetingCNY,
+			"costByModel":          costByModel,
 			"dailyTokenBudget":     dailyTokenBudget,
 			"tokenBudgetPct":       tokenBudgetPct,
 			"abPairedCount":        abPairedCount,
@@ -1368,6 +1815,44 @@ func main() {
 			return
 		}
 		c.JSON(http.StatusOK, qcWorker.GetConcurrencySnapshot(c.Request.Context()))
+	})
+
+	// 5.9.1 单场质检流水线实时进度轨迹追踪（点击在途任务或刚完成任务时实时透视当前跑到哪个节点）
+	api.GET("/qc/jobs/:meetingId/trace", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin", "ops")
+		if sess == nil {
+			return
+		}
+		mid, err := strconv.ParseInt(strings.TrimSpace(c.Param("meetingId")), 10, 64)
+		if err != nil || mid <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "无效的会议 ID"})
+			return
+		}
+		job, ok := qcWorker.GetJobTrace(c.Request.Context(), mid)
+		if !ok || job == nil {
+			c.JSON(http.StatusOK, gin.H{"found": false, "meetingId": mid})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"found": true, "job": job})
+	})
+
+	// 5.9.2 三裁判交叉投票台账详情：按 qcId 读取完整主检 + 三裁判思考链、原文引证与执行流水
+	api.GET("/qc/tribunal/:qcId/detail", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin", "ops")
+		if sess == nil {
+			return
+		}
+		qid, err := strconv.ParseInt(strings.TrimSpace(c.Param("qcId")), 10, 64)
+		if err != nil || qid <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "无效的质检单 ID"})
+			return
+		}
+		detail, err := qcWorker.GetTribunalAuditDetail(c.Request.Context(), qid)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, detail)
 	})
 
 	// 5.10 可视化流水线编排配置读写（Redis 毫秒级热更新 + K8s Deployment/HPA 实机扩缩容）
@@ -1452,10 +1937,20 @@ func main() {
 		if verbatimText != "" {
 			filterText = filterText + "\n" + verbatimText
 		}
-		if reason := qcWorker.CheckHardFilter(c.Request.Context(), title, filterText, attCnt, durMins, manualSens); reason != "" {
+		deptName, _ := body["deptName"].(string)
+		gateRes := qcWorker.EvaluateSensitiveGate(c.Request.Context(), worker.SensitiveGateInput{
+			Title:           title,
+			Transcript:      filterText,
+			DeptName:        deptName,
+			HumanCount:      attCnt,
+			DurationMins:    durMins,
+			ManualSensitive: manualSens,
+		})
+		if gateRes.Blocked {
 			c.JSON(http.StatusOK, gin.H{
 				"status":         "EXCLUDED",
-				"exclude_reason": reason,
+				"exclude_reason": gateRes.Reason,
+				"gate_verdict":   gateRes,
 			})
 			return
 		}
@@ -1503,21 +1998,41 @@ func main() {
 		}
 		wm := store.GetWeightMatrix(c.Request.Context())
 		abGroup, _ := body["abGroup"].(string)
+		memCfg := store.GetMemoryConfig(c.Request.Context())
+		var sbQueryEmb []float32
+		if qcWorker.Memory() != nil {
+			sbQueryEmb = qcWorker.Memory().GetQueryEmbeddingCached(c.Request.Context(), memCfg, title+" "+topicLabel+" "+filterText)
+		}
+		var sbRelated []worker.RelatedMeetingHit
+		if qcWorker.Archive() != nil && memCfg.ArchiveRecallEnabled {
+			sbRelated = qcWorker.Archive().SearchRelatedMeetings(c.Request.Context(), worker.RelatedMeetingSearchInput{
+				Title:          title,
+				DeptName:       deptName,
+				TopicLabel:     topicLabel,
+				QueryText:      filterText,
+				QueryEmbedding: sbQueryEmb,
+				Limit:          memCfg.ArchiveTopMeetings,
+			})
+		}
 		evalPayload := map[string]any{
 			"request_id": fmt.Sprintf("sb_%d", time.Now().UnixNano()),
 			"meeting": map[string]any{
 				"title":                title,
 				"topic_label":          topicLabel,
+				"dept_name":            deptName,
 				"actual_minutes":       durMins,
 				"human_invited_count":  attCnt,
 				"human_attended_count": attCnt,
 			},
-			"transcript": transcriptPayload,
+			"transcript":       transcriptPayload,
+			"related_meetings": sbRelated,
 			"standard": map[string]any{
 				"version":            wm.Version,
 				"gate_min_chars":     gateMinChars,
 				"type_weight_matrix": wm.ToPythonMap(),
 			},
+			"_query_embedding":     sbQueryEmb,
+			"_record_memory_event": false,
 		}
 		var resp map[string]any
 		var err error
@@ -1529,6 +2044,9 @@ func main() {
 			resp, err = qcWorker.CallShadowEngine(c.Request.Context(), qcWorker.EnrichAgentPayload(c.Request.Context(), "judge1", evalPayload, title, text))
 		} else {
 			resp, err = qcWorker.CallPythonEngine(c.Request.Context(), qcWorker.EnrichAgentPayload(c.Request.Context(), "primary", evalPayload, title, text))
+		}
+		if err == nil && resp != nil {
+			resp["gate_verdict"] = gateRes
 		}
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"message": "Python AI 引擎调用失败: " + err.Error()})
@@ -2255,6 +2773,473 @@ func main() {
 		c.Data(http.StatusOK, "application/x-ndjson; charset=utf-8", []byte(sb.String()))
 	})
 
+	// 9.8 Agent 记忆中心（Magpie 范式：4 指标 + 4 开关 + 双轨晋升 + 每晚整理 + 备份导出）与 OpenSearch 历史会议语义归档
+	api.GET("/memories/overview", func(c *gin.Context) {
+		if requireRoles(c, "governance_admin", "ops") == nil {
+			return
+		}
+		days := 7
+		if c.Query("days") == "30" {
+			days = 30
+		}
+		cfg := store.GetMemoryConfig(c.Request.Context())
+		stats := store.GetMemoryActivityStats(c.Request.Context(), days)
+		var osSt worker.OpenSearchStatus
+		if qcWorker.Archive() != nil {
+			osSt = qcWorker.Archive().Status(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"config":     cfg,
+			"stats":      stats,
+			"openSearch": osSt,
+		})
+	})
+
+	api.PUT("/memories/config", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		var req db.AgentMemoryConfig
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "记忆配置参数格式错误"})
+			return
+		}
+		saved, err := store.SaveMemoryConfig(c.Request.Context(), req, sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "保存记忆配置失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "update_memory_config", "memory_config", "agent_memory_config", map[string]any{
+			"injectEnabled":             saved.InjectEnabled,
+			"autoLearnEnabled":          saved.AutoLearnEnabled,
+			"nightlyConsolidateEnabled": saved.NightlyConsolidateEnabled,
+			"semanticSearchEnabled":     saved.SemanticSearchEnabled,
+			"aiSensitiveGateEnabled":    saved.AISensitiveGateEnabled,
+		})
+		c.JSON(http.StatusOK, gin.H{"ok": true, "config": saved})
+	})
+
+	api.GET("/memories", func(c *gin.Context) {
+		if requireRoles(c, "governance_admin", "ops") == nil {
+			return
+		}
+		items, err := store.ListMemories(c.Request.Context(), db.MemoryListFilter{
+			Status:   c.DefaultQuery("status", "active"),
+			Kind:     c.DefaultQuery("kind", "all"),
+			Scope:    c.DefaultQuery("scope", "all"),
+			DeptName: c.Query("dept"),
+			Query:    c.Query("q"),
+			Limit:    200,
+		})
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "查询记忆列表失败: " + err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items})
+	})
+
+	api.POST("/memories", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		var req db.AgentMemory
+		if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Content) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请填写记忆内容"})
+			return
+		}
+		req.Source = "manual"
+		if req.Status == "" {
+			req.Status = "active"
+		}
+		saved, _, err := store.UpsertMemory(c.Request.Context(), req, sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "新增记忆失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+			// 若开启了按意思搜索，异步补齐向量不阻塞接口响应
+			go func(mem db.AgentMemory) {
+				ectx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				mcfg := store.GetMemoryConfig(ectx)
+				if !mcfg.SemanticSearchEnabled {
+					return
+				}
+				if vec, err := qcWorker.Memory().EmbedText(ectx, mcfg.EmbeddingProviderID, mcfg.EmbeddingModel, mem.Title+" "+mem.Content+" "+strings.Join(mem.Tags, " ")); err == nil && len(vec) > 0 {
+					_ = store.UpdateMemoryEmbedding(ectx, mem.ID, vec, mcfg.EmbeddingModel)
+					qcWorker.Memory().BumpCacheVersion(ectx)
+				}
+			}(saved)
+		}
+		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "create_memory", "agent_memory", saved.ID, map[string]any{"title": saved.Title, "kind": saved.Kind, "scope": saved.Scope})
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.PUT("/memories/:id", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		id := strings.TrimSpace(c.Param("id"))
+		existing, err := store.GetMemoryByID(c.Request.Context(), id)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"message": "记忆不存在"})
+			return
+		}
+		var req db.AgentMemory
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "参数错误"})
+			return
+		}
+		req.ID = id
+		req.Source = existing.Source
+		if req.Status == "" {
+			req.Status = existing.Status
+		}
+		if req.EvidenceCount <= 0 {
+			req.EvidenceCount = existing.EvidenceCount
+		}
+		if req.SourceMeetingIDs == nil {
+			req.SourceMeetingIDs = existing.SourceMeetingIDs
+		}
+		saved, _, err := store.UpsertMemory(c.Request.Context(), req, sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "更新记忆失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.POST("/memories/:id/promote", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		saved, err := store.PromoteMemory(c.Request.Context(), strings.TrimSpace(c.Param("id")), sess.Name, "管理员人工保留转正")
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "保留转正失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.POST("/memories/:id/archive", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			reason = "管理员手动归档"
+		}
+		saved, err := store.ArchiveMemory(c.Request.Context(), strings.TrimSpace(c.Param("id")), sess.Name, reason)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "归档失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.POST("/memories/:id/restore", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		saved, err := store.RestoreMemory(c.Request.Context(), strings.TrimSpace(c.Param("id")), sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "恢复失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.POST("/memories/:id/pin", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		var body struct {
+			Pinned bool `json:"pinned"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "参数错误"})
+			return
+		}
+		saved, err := store.TogglePinMemory(c.Request.Context(), strings.TrimSpace(c.Param("id")), body.Pinned, sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "置顶设置失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.POST("/memories/:id/promote-global", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		saved, err := store.PromoteMemoryScopeGlobal(c.Request.Context(), strings.TrimSpace(c.Param("id")), sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "提升全企业共享失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "memory": saved})
+	})
+
+	api.DELETE("/memories/:id", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		id := strings.TrimSpace(c.Param("id"))
+		if err := store.DeleteMemory(c.Request.Context(), id); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "删除记忆失败: " + err.Error()})
+			return
+		}
+		if qcWorker.Memory() != nil {
+			qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+		}
+		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "delete_memory", "agent_memory", id, map[string]any{})
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	api.POST("/memories/consolidate", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		if qcWorker.Memory() == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"message": "记忆引擎未就绪"})
+			return
+		}
+		rep, err := qcWorker.Memory().RunConsolidation(c.Request.Context(), "manual", sess.Name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "整理失败: " + err.Error()})
+			return
+		}
+		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "consolidate_memories", "agent_memory", "all", map[string]any{"summary": rep.Summary})
+		c.JSON(http.StatusOK, gin.H{"ok": true, "report": rep})
+	})
+
+	api.POST("/memories/backfill-embeddings", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		if qcWorker.Memory() == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"message": "记忆引擎未就绪"})
+			return
+		}
+		updated, failed, err := qcWorker.Memory().BackfillEmbeddings(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": "向量回填失败: " + err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "updated": updated, "failed": failed})
+	})
+
+	api.GET("/memories/export", func(c *gin.Context) {
+		if requireRoles(c, "governance_admin", "ops") == nil {
+			return
+		}
+		all, _ := store.ListMemories(c.Request.Context(), db.MemoryListFilter{Status: "all", Limit: 500})
+		cfg := store.GetMemoryConfig(c.Request.Context())
+		payload, _ := json.MarshalIndent(map[string]any{
+			"exportedAt": time.Now().Format(time.RFC3339),
+			"config":     cfg,
+			"memories":   all,
+		}, "", "  ")
+		c.Header("Content-Disposition", "attachment; filename=meeting-elf-memories-backup.json")
+		c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+	})
+
+	// 9.9 OpenSearch 历史会议全文归档管理、试搜与存量回填
+	api.GET("/archive/meetings", func(c *gin.Context) {
+		if requireRoles(c, "governance_admin", "ops") == nil {
+			return
+		}
+		items, err := store.ListMeetingArchiveMeta(c.Request.Context(), c.Query("q"), 80)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		var osSt worker.OpenSearchStatus
+		if qcWorker.Archive() != nil {
+			osSt = qcWorker.Archive().Status(c.Request.Context())
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items, "openSearch": osSt})
+	})
+
+	api.POST("/archive/search", func(c *gin.Context) {
+		if requireRoles(c, "governance_admin", "ops") == nil {
+			return
+		}
+		var req struct {
+			Query      string `json:"query"`
+			DeptName   string `json:"deptName"`
+			TopicLabel string `json:"topicLabel"`
+			Limit      int    `json:"limit"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Query) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "请输入检索内容"})
+			return
+		}
+		started := time.Now()
+		mcfg := store.GetMemoryConfig(c.Request.Context())
+		var qEmb []float32
+		if qcWorker.Memory() != nil {
+			qEmb = qcWorker.Memory().GetQueryEmbeddingCached(c.Request.Context(), mcfg, req.Query)
+		}
+		hits := []worker.RelatedMeetingHit{}
+		if qcWorker.Archive() != nil {
+			hits = qcWorker.Archive().SearchRelatedMeetings(c.Request.Context(), worker.RelatedMeetingSearchInput{
+				Title:          req.Query,
+				DeptName:       req.DeptName,
+				TopicLabel:     req.TopicLabel,
+				QueryText:      req.Query,
+				QueryEmbedding: qEmb,
+				Limit:          req.Limit,
+			})
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"ok":         true,
+			"hits":       hits,
+			"latencyMs":  time.Since(started).Milliseconds(),
+			"usedVector": len(qEmb) > 0,
+		})
+	})
+
+	api.POST("/archive/meetings/:id/recall-toggle", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		mid, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || mid <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "无效会议 ID"})
+			return
+		}
+		var body struct {
+			RecallAllowed bool   `json:"recallAllowed"`
+			Reason        string `json:"reason"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "参数错误"})
+			return
+		}
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			if body.RecallAllowed {
+				reason = "管理员解除封存，恢复 AI 语义召回"
+			} else {
+				reason = "管理员一键封存，禁止 AI 跨会语义召回"
+			}
+		}
+		if qcWorker.Archive() != nil {
+			if err := qcWorker.Archive().UpdateMeetingRecallAllowed(c.Request.Context(), mid, body.RecallAllowed, reason); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
+		}
+		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "toggle_archive_recall", "meeting_archive", strconv.FormatInt(mid, 10), map[string]any{"recallAllowed": body.RecallAllowed, "reason": reason})
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	api.POST("/archive/backfill", func(c *gin.Context) {
+		sess := requireRoles(c, "governance_admin")
+		if sess == nil {
+			return
+		}
+		if qcWorker.Archive() == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"message": "归档引擎未就绪"})
+			return
+		}
+		rows, err := store.Pool.Query(c.Request.Context(), `
+			SELECT DISTINCT ON (m.id)
+				m.id, COALESCE(m.meeting_no,''), m.title, COALESCE(m.stat_dept_name,''),
+				m.topic_id, COALESCE(tp.display_name,'无'),
+				to_char(m.planned_start_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD'),
+				m.attendee_open_ids, m.is_manual_sensitive,
+				COALESCE(ms.summary_text,''), COALESCE(ms.key_decisions,'[]'::jsonb),
+				COALESCE(t.raw_text,''), COALESCE(t.verbatim_text,'')
+			FROM meetings m
+			JOIN meeting_transcripts t ON t.meeting_id = m.id
+			LEFT JOIN meeting_topics tp ON tp.id = m.topic_id
+			LEFT JOIN meeting_summaries ms ON ms.meeting_id = m.id
+			ORDER BY m.id DESC, t.version_no DESC
+			LIMIT 100
+		`)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		synced, skipped := 0, 0
+		for rows.Next() {
+			var mid int64
+			var mNo, mTitle, mDept, tLabel, mDate, sumTxt, rawTxt, verbTxt string
+			var tid *int64
+			var attIDs []string
+			var manualSens bool
+			var decsRaw []byte
+			if rows.Scan(&mid, &mNo, &mTitle, &mDept, &tid, &tLabel, &mDate, &attIDs, &manualSens, &sumTxt, &decsRaw, &rawTxt, &verbTxt) != nil {
+				skipped++
+				continue
+			}
+			var decs []string
+			_ = json.Unmarshal(decsRaw, &decs)
+			if err := qcWorker.Archive().ArchiveMeeting(c.Request.Context(), worker.ArchiveMeetingRequest{
+				MeetingID:        mid,
+				MeetingNo:        mNo,
+				Title:            mTitle,
+				DeptName:         mDept,
+				TopicID:          tid,
+				TopicLabel:       tLabel,
+				MeetingDate:      mDate,
+				AttendeeOpenIDs:  attIDs,
+				SummaryText:      sumTxt,
+				KeyDecisions:     decs,
+				RawTranscript:    rawTxt,
+				VerbatimText:     verbTxt,
+				SensitivityLevel: map[bool]string{true: "confidential", false: "normal"}[manualSens],
+				RecallAllowed:    !manualSens,
+			}); err == nil {
+				synced++
+			} else {
+				skipped++
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "synced": synced, "skipped": skipped})
+	})
+
 	// 10. 审计日志（归口管理员 / 运维可见）
 	api.GET("/audit-logs", func(c *gin.Context) {
 		if requireRoles(c, "governance_admin", "ops") == nil {
@@ -2456,10 +3441,47 @@ func main() {
 			return
 		}
 		isGovAdmin := sess.Role == "governance_admin"
+		userLeafDept, userTopDept, _ := fsClient.GetOrgUserDeptMapCached(c.Request.Context())
+		_, _, idByName := fsClient.LookupOrgUserProfiles(c.Request.Context())
+
+		type geneItem struct {
+			Dept  string `json:"dept"`
+			Count int    `json:"count"`
+		}
+		buildGenes := func(openIDs []string) []geneItem {
+			counts := map[string]int{}
+			seenUID := map[string]bool{}
+			for _, uid := range openIDs {
+				uid = strings.TrimSpace(uid)
+				if !strings.HasPrefix(uid, "ou_") || seenUID[uid] {
+					continue
+				}
+				seenUID[uid] = true
+				leaf := strings.TrimSpace(userLeafDept[uid])
+				if leaf == "" {
+					leaf = strings.TrimSpace(userTopDept[uid])
+				}
+				if leaf != "" {
+					counts[leaf]++
+				}
+			}
+			out := make([]geneItem, 0, len(counts))
+			for dept, cnt := range counts {
+				out = append(out, geneItem{Dept: dept, Count: cnt})
+			}
+			sort.Slice(out, func(i, j int) bool {
+				if out[i].Count != out[j].Count {
+					return out[i].Count > out[j].Count
+				}
+				return out[i].Dept < out[j].Dept
+			})
+			return out
+		}
+
 		rows, err := store.Pool.Query(c.Request.Context(), `
 			SELECT id, meeting_code, COALESCE(feishu_event_id,''), COALESCE(meeting_no,''), title, topic_label,
 			       booking_type, COALESCE(room_id,''), COALESCE(room_name,'线上视频会议'), COALESCE(campus,'线上'),
-			       organizer_name, stat_dept_name,
+			       organizer_name, COALESCE(organizer_open_id,''), COALESCE(attendee_open_ids, ARRAY[]::TEXT[]), stat_dept_name,
 			       EXTRACT(EPOCH FROM planned_start_at)::bigint, EXTRACT(EPOCH FROM planned_end_at)::bigint,
 			       human_invited_count, is_manual_sensitive, is_recurring, enable_minutes, COALESCE(app_link,''), status
 			FROM meetings
@@ -2470,30 +3492,51 @@ func main() {
 			LIMIT 100
 		`, sess.OpenID, isGovAdmin)
 		items := []map[string]any{}
+		itemAttSeed := [][]string{}
+		itemEventIDs := []string{}
 		seenEvents := map[string]bool{}
 		seenMeetingNos := map[string]bool{}
 		if err == nil && rows != nil {
 			defer rows.Close()
 			for rows.Next() {
 				var id, st, et int64
-				var mCode, evID, mno, title, topic, bType, rid, rname, camp, org, dept, link, status string
+				var mCode, evID, mno, title, topic, bType, rid, rname, camp, org, orgOID, dept, link, status string
+				var attOIDs []string
 				var cnt int
 				var sens, rec, mins bool
-				if rows.Scan(&id, &mCode, &evID, &mno, &title, &topic, &bType, &rid, &rname, &camp, &org, &dept, &st, &et, &cnt, &sens, &rec, &mins, &link, &status) == nil {
+				if rows.Scan(&id, &mCode, &evID, &mno, &title, &topic, &bType, &rid, &rname, &camp, &org, &orgOID, &attOIDs, &dept, &st, &et, &cnt, &sens, &rec, &mins, &link, &status) == nil {
 					if evID != "" {
 						seenEvents[evID] = true
 					}
 					if cleanMno := strings.ReplaceAll(strings.TrimSpace(mno), " ", ""); cleanMno != "" {
 						seenMeetingNos[cleanMno] = true
 					}
+					if orgOID == "" && org != "" {
+						orgOID = idByName[strings.TrimSpace(org)]
+					}
+					// 用发起人真实飞书细部门纠正历史错误归属部门
+					realDept := strings.TrimSpace(userLeafDept[orgOID])
+					if realDept == "" {
+						realDept = strings.TrimSpace(userTopDept[orgOID])
+					}
+					if realDept == "" {
+						realDept = dept
+					}
+					seed := make([]string, 0, len(attOIDs)+1)
+					if strings.HasPrefix(orgOID, "ou_") {
+						seed = append(seed, orgOID)
+					}
+					seed = append(seed, attOIDs...)
 					items = append(items, map[string]any{
 						"id": id, "meetingCode": mCode, "eventId": evID, "meetingNo": mno,
 						"title": title, "topicLabel": topic, "bookingType": bType,
 						"roomId": rid, "roomName": rname, "campus": camp,
-						"organizer": org, "department": dept, "start": st, "end": et,
+						"organizer": org, "department": realDept, "start": st, "end": et,
 						"attendeeCount": cnt, "isSensitive": sens, "isRecurring": rec,
 						"hasMinutes": mins, "appLink": link, "status": status, "source": "meeting_elf",
 					})
+					itemAttSeed = append(itemAttSeed, seed)
+					itemEventIDs = append(itemEventIDs, evID)
 				}
 			}
 		}
@@ -2520,7 +3563,37 @@ func main() {
 						"attendeeCount": 0, "isSensitive": false, "isRecurring": false,
 						"hasMinutes": true, "appLink": ev.AppLink, "status": stLabel, "source": "feishu_calendar",
 					})
+					itemAttSeed = append(itemAttSeed, []string{})
+					itemEventIDs = append(itemEventIDs, ev.EventID)
 				}
+			}
+		}
+
+		// 并发拉取带缓存的飞书日程全量参会人，聚合每场会议最细部门因子（会议基因）
+		if len(items) > 0 {
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 8)
+			extraAtts := make([][]string, len(items))
+			for idx, evID := range itemEventIDs {
+				if evID == "" || strings.HasPrefix(evID, "evt_local_") {
+					continue
+				}
+				i := idx
+				eid := evID
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					extraAtts[i] = fsClient.ListEventAttendeeOpenIDsCached(c.Request.Context(), eid)
+				}()
+			}
+			wg.Wait()
+			for i := range items {
+				combined := make([]string, 0, len(itemAttSeed[i])+len(extraAtts[i]))
+				combined = append(combined, itemAttSeed[i]...)
+				combined = append(combined, extraAtts[i]...)
+				items[i]["genes"] = buildGenes(combined)
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{"items": items})
@@ -2782,16 +3855,17 @@ func main() {
 				WHERE id=$6
 			`, string(newFinB), tot, grade, sess.Name, req.Reason, qcID)
 
-			// 申诉改判反哺：若管理员勾选「沉淀为 Agent 错题本训练样本」，自动写入 ai_training_samples 实时生效
+			// 申诉改判反哺：若管理员勾选「沉淀为 Agent 错题本训练样本」，自动写入 ai_training_samples 并同步沉淀为受保护的口径规则记忆（source=appeal）
 			if req.SaveAsTrainingSample {
-				var mTitle, mType, rawTxt string
+				var mTitle, mType, mDept, rawTxt string
+				var mID int64
 				_ = store.Pool.QueryRow(c.Request.Context(), `
-					SELECT m.title, COALESCE(q.meeting_type,'专题会'), COALESCE(t.raw_text,'')
+					SELECT q.meeting_id, m.title, COALESCE(q.meeting_type,'专题会'), COALESCE(q.dept_snapshot_name,''), COALESCE(t.raw_text,'')
 					FROM qc_records q
 					JOIN meetings m ON m.id = q.meeting_id
 					LEFT JOIN meeting_transcripts t ON t.id = q.transcript_id
 					WHERE q.id = $1
-				`, qcID).Scan(&mTitle, &mType, &rawTxt)
+				`, qcID).Scan(&mID, &mTitle, &mType, &mDept, &rawTxt)
 				rRunes := []rune(strings.TrimSpace(rawTxt))
 				if len(rRunes) > 220 {
 					rRunes = rRunes[:220]
@@ -2810,6 +3884,30 @@ func main() {
 					SourceQCID:        qcID,
 					Enabled:           true,
 				}, sess.Name)
+
+				// 同步沉淀为「Agent 记忆中心」高可信口径规则（直接 active，永久受每晚整理保护）
+				scope := "global"
+				if strings.TrimSpace(mDept) != "" {
+					scope = "dept"
+				}
+				_, _, _ = store.UpsertMemory(c.Request.Context(), db.AgentMemory{
+					Kind:             "rule",
+					Scope:            scope,
+					DeptName:         mDept,
+					Title:            fmt.Sprintf("改判口径：%s（%s）", mTitle, mType),
+					Content:          strings.TrimSpace(req.Reason),
+					Why:              fmt.Sprintf("源自人工申诉复核改判（终评 %s %d/30，由 %s 确认）", grade, tot, sess.Name),
+					Tags:             []string{mType, "申诉改判", grade},
+					Source:           "appeal",
+					Status:           "active",
+					Pinned:           false,
+					EvidenceCount:    1,
+					SourceMeetingIDs: []int64{mID},
+					SourceQCID:       qcID,
+				}, sess.Name)
+				if qcWorker.Memory() != nil {
+					qcWorker.Memory().BumpCacheVersion(c.Request.Context())
+				}
 			}
 		}
 		store.WriteAudit(c.Request.Context(), sess.OpenID, sess.Name, sess.Role, "resolve_appeal", "qc_record", strconv.FormatInt(qcID, 10), map[string]any{"conclusion": req.Conclusion, "reason": req.Reason})

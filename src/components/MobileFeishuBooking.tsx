@@ -283,6 +283,8 @@ export const MobileFeishuBooking: React.FC<MobileFeishuBookingProps> = ({
                 className="fs-vtimeline-row"
                 style={{ top: idx * HOUR_HEIGHT, height: HOUR_HEIGHT }}
                 onClick={() => {
+                  if (selectedDate < todayStr) return;
+                  if (selectedDate === todayStr && h + 1 <= nowHour) return;
                   if (h < 23 && detailRoom.status === 'active') {
                     onOpenCreate('room', detailRoom.id, h);
                   }

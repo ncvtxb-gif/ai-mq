@@ -144,16 +144,22 @@ export interface RoomSlotBooking {
   durationHours: number; // 0.5, 1, 2...
   title: string;
   organizer: string;
+  organizerId?: string;
+  organizerAvatar?: string;
+  organizerNick?: string;
   department: string;
+  meetingNo?: string;
   attendeeCount: number;
   source: 'meeting_elf' | 'lark_app';
   isSensitive: boolean;
+  isMine?: boolean;
   isRecurring: boolean;
   status: BookingStatus;
   hasMinutes: boolean;
   isOnlineOnly?: boolean;
   campus: string;
   roomName: string;
+  roomCapacity?: number;
 }
 
 export interface MeetingRoom {

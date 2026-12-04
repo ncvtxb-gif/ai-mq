@@ -3,8 +3,13 @@ export interface SessionInfo {
   authenticated: boolean;
   account: string | null;
   selfId?: string;
+  avatar?: string;
+  nickname?: string;
+  deptPath?: string;
   role?: string;
   department?: string;
+  topDepartment?: string;
+  topDepartments?: string[];
   csrf?: string;
   feishuReady?: boolean;
   loginUrl?: string;
@@ -75,13 +80,29 @@ export interface QCABSummary {
   avgLatencyMs: number;
 }
 
+export interface LiveNodeTrace {
+  status: 'idle' | 'running' | 'passed' | 'blocked' | 'error';
+  startedAt?: number;
+  elapsedMs?: number;
+  detail?: string;
+  badge?: string;
+  podName?: string;
+}
+
 export interface QCActiveJob {
   meetingId: number;
+  meetingNo?: string;
   title: string;
   roomName: string;
   stage: string;
+  currentNode?: string;
   podName: string;
   startedAt: number;
+  updatedAt?: number;
+  finished?: boolean;
+  finalStatus?: 'passed' | 'blocked' | 'error';
+  qcId?: number;
+  nodes?: Record<string, LiveNodeTrace>;
 }
 
 export interface QCWorkerPodStatus {
@@ -204,6 +225,45 @@ export interface RecentTribunalRecord {
   updatedAt: string;
 }
 
+export interface TribunalAuditDetailResp {
+  qcId: number;
+  qcCode: string;
+  meetingId: number;
+  meetingNo: string;
+  title: string;
+  roomName: string;
+  organizer: string;
+  department: string;
+  topicLabel: string;
+  status: string;
+  meetingType: string;
+  plannedMins: number;
+  actualMins: number;
+  humanInvited: number;
+  humanAttended: number;
+  sourceMode: string;
+  charCount: number;
+  primaryTotal: number;
+  primaryGrade: string;
+  updatedAt: string;
+  verdict?: TribunalVerdict;
+  primaryEval?: Record<string, unknown> | null;
+  judgesEval?: {
+    judge1?: Record<string, unknown> | null;
+    judge2?: Record<string, unknown> | null;
+    judge3?: Record<string, unknown> | null;
+  };
+  taskRuns?: {
+    id: number;
+    taskType: string;
+    stage: string;
+    status: string;
+    detail: string;
+    durationMs: number;
+    time: string;
+  }[];
+}
+
 export interface QCConcurrencySnapshot {
   summary: {
     standbyPods: number;
@@ -323,7 +383,103 @@ export interface AgentTrainingSample {
 export interface FeishuContact {
   id: string;
   name: string;
+  kind?: 'user' | 'chat' | 'external';
+  nickname?: string;
+  avatar?: string;
   department?: string;
+}
+
+export interface FeishuJsapiConfig {
+  appId: string;
+  timestamp: number;
+  nonceStr: string;
+  signature: string;
+}
+
+export interface FeishuDeptSearchHit {
+  id: string;
+  name: string;
+  path: string;
+  memberCount: number;
+  members?: FeishuContact[];
+}
+
+export interface UserBusyStatus {
+  busy: boolean;
+  conflictRange?: string;
+  slots?: [number, number][];
+}
+
+export interface VCParticipantDetail {
+  openId?: string;
+  name: string;
+  department?: string;
+  isHost: boolean;
+  isCohost: boolean;
+  isExternal: boolean;
+  device?: string;
+  location?: string;
+  joinTime?: string;
+  leaveTime?: string;
+  durationSec: number;
+  durationText?: string;
+  leaveReason?: string;
+  audio: boolean;
+  video: boolean;
+  sharing: boolean;
+}
+
+export interface VCSessionDetail {
+  vcMeetingId: string;
+  topic: string;
+  meetingNo: string;
+  status: number; // 1=呼叫中, 2=进行中, 3=已结束
+  statusLabel: string;
+  startTime: number;
+  endTime: number;
+  startTimeText?: string;
+  endTimeText?: string;
+  durationSec: number;
+  participantCount: number;
+  participantCountAccumulated: number;
+  noteId?: string;
+  hasNote: boolean;
+  isExternal: boolean;
+  appLink?: string;
+  recordingUrl?: string;
+  recordingDurationMs?: number;
+  useAudio: boolean;
+  useVideo: boolean;
+  useRecording: boolean;
+  useShareScreen: boolean;
+  useFollowScreen: boolean;
+  usePstn: boolean;
+  participants: VCParticipantDetail[];
+}
+
+export interface VCMeetingDetailResp {
+  meetingNo: string;
+  date: string;
+  found: boolean;
+  sessions: VCSessionDetail[];
+  roomMeta?: {
+    id: string;
+    name: string;
+    campus: string;
+    floor: string;
+    capacity: number;
+    devices: string[];
+  };
+  localMeta?: {
+    topicLabel: string;
+    description: string;
+    organizer: string;
+    department: string;
+    enableMinutes: boolean;
+    isSensitive: boolean;
+    invitedCount: number;
+  };
+  vcError?: string;
 }
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -340,6 +496,148 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(data.message || `HTTP ${resp.status}`);
   }
   return data as T;
+}
+
+export interface AgentMemory {
+  id: string;
+  kind: 'rule' | 'preference' | 'fact' | 'episode';
+  scope: 'global' | 'dept' | 'topic';
+  deptName: string;
+  topicId?: number | null;
+  topicLabel: string;
+  title: string;
+  content: string;
+  why: string;
+  tags: string[];
+  source: 'manual' | 'appeal' | 'auto_qc' | string;
+  status: 'candidate' | 'active' | 'archived';
+  pinned: boolean;
+  evidenceCount: number;
+  sourceMeetingIds: number[];
+  sourceQcId?: number;
+  hasEmbedding: boolean;
+  embeddingModel?: string;
+  recallCount: number;
+  lastRecalledAt?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt?: string;
+  archiveReason?: string;
+}
+
+export interface AgentMemoryConfig {
+  injectEnabled: boolean;
+  injectAgents: Record<string, boolean>;
+  injectTopK: number;
+  injectMaxChars: number;
+  autoLearnEnabled: boolean;
+  corroborationThreshold: number;
+  learnProviderId: string;
+  learnModel: string;
+  nightlyConsolidateEnabled: boolean;
+  consolidateHour: number;
+  archiveInactiveDays: number;
+  candidateExpireDays: number;
+  eventRetainDays: number;
+  semanticSearchEnabled: boolean;
+  embeddingProviderId: string;
+  embeddingModel: string;
+  embeddingDims: number;
+  archiveRecallEnabled: boolean;
+  archiveTopMeetings: number;
+  archiveTimeDecayDays: number;
+  archiveMinOverlapHumans: number;
+  archiveMinOverlapRatio: number;
+  rerankEnabled: boolean;
+  rerankProviderId: string;
+  rerankModel: string;
+  aiSensitiveGateEnabled: boolean;
+  restrictedDepts: string[];
+  lastConsolidatedAt?: string;
+  lastConsolidateSummary?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface MemoryActivityStats {
+  days: number;
+  createdCount: number;
+  createdPerDay: number;
+  recallHits: number;
+  recallQcCount: number;
+  totalQcCount: number;
+  recallRate: number;
+  updatedCount: number;
+  updateRate: number;
+  cleanedCount: number;
+  cleanRate: number;
+  activeTotal: number;
+  candidateTotal: number;
+  archivedTotal: number;
+  pinnedTotal: number;
+  embeddedTotal: number;
+  archivedMeetingsTotal: number;
+  recallableMeetingsTotal: number;
+  maskedChunksTotal: number;
+}
+
+export interface OpenSearchStatus {
+  configured: boolean;
+  reachable: boolean;
+  url: string;
+  indexName: string;
+  clusterState?: string;
+  docCount: number;
+  message: string;
+}
+
+export interface MeetingArchiveMeta {
+  meetingId: number;
+  meetingNo: string;
+  title: string;
+  deptName: string;
+  topicId?: number | null;
+  topicLabel: string;
+  meetingDate: string;
+  attendeeOpenIds: string[];
+  attendeeNames: string[];
+  summaryText: string;
+  keyDecisions: string[];
+  sensitivityLevel: string;
+  sensitivityReason: string;
+  recallAllowed: boolean;
+  chunkCount: number;
+  maskedChunkCount: number;
+  openSearchSynced: boolean;
+  syncedAt?: string;
+  updatedAt?: string;
+}
+
+export interface RelatedMeetingHit {
+  meetingId: number;
+  meetingNo?: string;
+  title: string;
+  deptName: string;
+  topicLabel?: string;
+  meetingDate: string;
+  score: number;
+  summaryText: string;
+  keyDecisions: string[];
+  matchedSnippets: string[];
+  sourceEngine: string;
+  matchReason: string;
+}
+
+export interface ConsolidationReport {
+  runAt: string;
+  trigger: string;
+  mergedCount: number;
+  archivedCount: number;
+  expiredCandidates: number;
+  eventsCleaned: number;
+  protectedCount: number;
+  summary: string;
 }
 
 export const api = {
@@ -370,8 +668,12 @@ export const api = {
           title?: string;
           organizer?: string;
           organizerId?: string;
+          organizerAvatar?: string;
+          organizerNick?: string;
+          department?: string;
           meetingNo?: string;
           meetingUrl?: string;
+          isMine?: boolean;
         }[];
       }[];
       localBookings: {
@@ -380,10 +682,14 @@ export const api = {
         title: string;
         topicLabel: string;
         organizer: string;
+        organizerId?: string;
+        organizerAvatar?: string;
+        organizerNick?: string;
         department: string;
         start: number;
         end: number;
         isSensitive: boolean;
+        isMine?: boolean;
         status: string;
         meetingNo: string;
       }[];
@@ -393,8 +699,61 @@ export const api = {
         building ? `&building=${encodeURIComponent(building)}` : ''
       }${force ? '&force=true' : ''}`
     ),
+  getMeetingVCDetail: (params: { meetingNo?: string; date?: string; roomId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.meetingNo) qs.set('meeting_no', params.meetingNo);
+    if (params.date) qs.set('date', params.date);
+    if (params.roomId) qs.set('room_id', params.roomId);
+    return reqJson<VCMeetingDetailResp>(`/api/v1/meetings/vc-detail?${qs.toString()}`);
+  },
   searchContacts: (q: string) =>
-    reqJson<{ people: FeishuContact[] }>(`/api/v1/contacts/search?q=${encodeURIComponent(q)}`),
+    reqJson<{ people: FeishuContact[]; departments?: FeishuDeptSearchHit[] }>(
+      `/api/v1/contacts/search?q=${encodeURIComponent(q)}`
+    ),
+  getContactsFreeBusy: (payload: {
+    userIds: string[];
+    date: string;
+    startUnix: number;
+    endUnix: number;
+  }) =>
+    reqJson<{ status: Record<string, UserBusyStatus> }>('/api/v1/contacts/freebusy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFeishuJsapiConfig: (url: string) =>
+    reqJson<FeishuJsapiConfig>(`/api/v1/feishu/jsapi-config?url=${encodeURIComponent(url)}`),
+  resolveDepartmentMembers: (departmentIds: string[]) =>
+    reqJson<{ people: FeishuContact[] }>('/api/v1/contacts/resolve-departments', {
+      method: 'POST',
+      body: JSON.stringify({ departmentIds }),
+    }),
+  resolveP2PChats: (
+    items: {
+      chatId: string;
+      openId?: string;
+      name: string;
+      avatar?: string;
+      chatTypeHint?: string;
+      hasUserType?: boolean;
+    }[],
+    date?: string
+  ) =>
+    reqJson<{
+      items: {
+        chatId: string;
+        openId?: string;
+        kind: 'user' | 'chat' | 'external';
+        name: string;
+        nickname?: string;
+        avatar?: string;
+        department?: string;
+        isExternal: boolean;
+      }[];
+      daySlots?: Record<string, [number, number][]>;
+    }>('/api/v1/contacts/resolve-p2p', {
+      method: 'POST',
+      body: JSON.stringify({ items, date }),
+    }),
   getOrgTree: (deptId = '0') =>
     reqJson<{
       deptId: string;
@@ -455,6 +814,7 @@ export const api = {
         appLink: string;
         status: string;
         source: string;
+        genes?: { dept: string; count: number }[];
       }[];
     }>('/api/v1/bookings/mine'),
   cancelBooking: (id: number | string) =>
@@ -469,6 +829,12 @@ export const api = {
     reqJson<QCABSummary>(`/api/v1/qc/ab/summary?group=${group}`),
   getQCConcurrency: () =>
     reqJson<QCConcurrencySnapshot>('/api/v1/qc/concurrency'),
+  getQCJobTrace: (meetingId: number) =>
+    reqJson<{ found: boolean; meetingId?: number; job?: QCActiveJob }>(
+      `/api/v1/qc/jobs/${meetingId}/trace`
+    ),
+  getTribunalAuditDetail: (qcId: number) =>
+    reqJson<TribunalAuditDetailResp>(`/api/v1/qc/tribunal/${qcId}/detail`),
   getPipelineConfig: () =>
     reqJson<PipelineConfig>('/api/v1/qc/pipeline-config'),
   savePipelineConfig: (cfg: PipelineConfig) =>
@@ -567,6 +933,25 @@ export const api = {
       totalDoubtfulDims: number;
       todayTokens: number;
       totalTokens: number;
+      todayInputTokens?: number;
+      todayOutputTokens?: number;
+      totalInputTokens?: number;
+      totalOutputTokens?: number;
+      todayCostCny?: number;
+      totalCostCny?: number;
+      avgCostPerMeetingCny?: number;
+      costByModel?: {
+        modelName: string;
+        calls: number;
+        todayInputTokens: number;
+        todayOutputTokens: number;
+        totalInputTokens: number;
+        totalOutputTokens: number;
+        inputPricePer1M: number;
+        outputPricePer1M: number;
+        todayCostCny: number;
+        totalCostCny: number;
+      }[];
       dailyTokenBudget: number;
       tokenBudgetPct: number;
       abPairedCount: number;
@@ -711,4 +1096,84 @@ export const api = {
       method: 'DELETE',
     }),
   getAuditLogs: () => reqJson<{ items: AuditLogItem[] }>('/api/v1/audit-logs'),
+  // Agent 记忆中心 & OpenSearch 全文语义归档
+  getMemoryOverview: (days: 7 | 30 = 7) =>
+    reqJson<{ config: AgentMemoryConfig; stats: MemoryActivityStats; openSearch: OpenSearchStatus }>(
+      `/api/v1/memories/overview?days=${days}`
+    ),
+  updateMemoryConfig: (cfg: AgentMemoryConfig) =>
+    reqJson<{ ok: boolean; config: AgentMemoryConfig }>('/api/v1/memories/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  getMemories: (params: { status?: string; kind?: string; scope?: string; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.scope) qs.set('scope', params.scope);
+    if (params.q) qs.set('q', params.q);
+    return reqJson<{ items: AgentMemory[] }>(`/api/v1/memories?${qs.toString()}`);
+  },
+  createMemory: (payload: Partial<AgentMemory>) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>('/api/v1/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (id: string, payload: Partial<AgentMemory>) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  promoteMemory: (id: string) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}/promote`, {
+      method: 'POST',
+    }),
+  archiveMemory: (id: string, reason?: string) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason || '' }),
+    }),
+  restoreMemory: (id: string) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+    }),
+  togglePinMemory: (id: string, pinned: boolean) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned }),
+    }),
+  promoteMemoryGlobal: (id: string) =>
+    reqJson<{ ok: boolean; memory: AgentMemory }>(`/api/v1/memories/${encodeURIComponent(id)}/promote-global`, {
+      method: 'POST',
+    }),
+  deleteMemory: (id: string) =>
+    reqJson<{ ok: boolean }>(`/api/v1/memories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  consolidateMemories: () =>
+    reqJson<{ ok: boolean; report: ConsolidationReport }>('/api/v1/memories/consolidate', {
+      method: 'POST',
+    }),
+  backfillMemoryEmbeddings: () =>
+    reqJson<{ ok: boolean; updated: number; failed: number }>('/api/v1/memories/backfill-embeddings', {
+      method: 'POST',
+    }),
+  getArchiveMeetings: (q?: string) =>
+    reqJson<{ items: MeetingArchiveMeta[]; openSearch: OpenSearchStatus }>(
+      `/api/v1/archive/meetings${q ? `?q=${encodeURIComponent(q)}` : ''}`
+    ),
+  searchArchiveMeetings: (payload: { query: string; deptName?: string; topicLabel?: string; limit?: number }) =>
+    reqJson<{ ok: boolean; hits: RelatedMeetingHit[]; latencyMs: number; usedVector: boolean }>('/api/v1/archive/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleArchiveRecall: (meetingId: number, recallAllowed: boolean, reason?: string) =>
+    reqJson<{ ok: boolean }>(`/api/v1/archive/meetings/${meetingId}/recall-toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ recallAllowed, reason: reason || '' }),
+    }),
+  backfillArchiveMeetings: () =>
+    reqJson<{ ok: boolean; synced: number; skipped: number }>('/api/v1/archive/backfill', {
+      method: 'POST',
+    }),
 };
